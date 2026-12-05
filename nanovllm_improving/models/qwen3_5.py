@@ -2,56 +2,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from transformers.models.qwen3_5.modeling_qwen3_5 import (
-    causal_conv1d_fn,
-    causal_conv1d_update,
-    torch_chunk_gated_delta_rule,
-    torch_recurrent_gated_delta_rule,
-)
-
+from nanovllm_improving.kernel import attention, causal_conv1d_fn, causal_conv1d_update, gated_delta_rule
 from nanovllm_improving.utils.context import get_context
-
-
-_FLASH_QLA = None
-
-
-def _gated_delta_rule(query, key, value, g, beta, initial_state, output_final_state, decode):
-    # decode 仍用逐步递推。prefill 在 CUDA 上优先用 Qwen 的 FlashQLA。
-    global _FLASH_QLA
-    use_flash = (
-        not decode
-        and query.is_cuda
-        and query.dtype in (torch.float16, torch.bfloat16)
-        and _FLASH_QLA is not False
-    )
-    if use_flash:
-        if _FLASH_QLA is None:
-            try:
-                from flash_qla import chunk_gated_delta_rule
-                _FLASH_QLA = chunk_gated_delta_rule
-            except Exception:
-                _FLASH_QLA = False
-        if _FLASH_QLA:
-            try:
-                return _FLASH_QLA(
-                    q=query,
-                    k=key,
-                    v=value,
-                    g=g.to(query.dtype),
-                    beta=beta.to(query.dtype),
-                    initial_state=None if initial_state is None else initial_state.to(query.dtype),
-                    output_final_state=output_final_state,
-                    use_qk_l2norm_in_kernel=True,
-                )
-            except Exception:
-                _FLASH_QLA = False
-    kernel = torch_recurrent_gated_delta_rule if decode else torch_chunk_gated_delta_rule
-    return kernel(
-        query, key, value, g=g, beta=beta,
-        initial_state=initial_state,
-        output_final_state=output_final_state,
-        use_qk_l2norm_in_kernel=True,
-    )
 
 
 def _text_config(config):
@@ -174,42 +126,12 @@ class Qwen3_5Attention(nn.Module):
             slot = context.slot_mapping
             self.k_cache.view(-1, self.num_kv_heads, self.head_dim)[slot] = key
             self.v_cache.view(-1, self.num_kv_heads, self.head_dim)[slot] = value
-        out = self._attend(query, key, value, context)
+        out = attention(
+            query, key, value, self.k_cache, self.v_cache, context,
+            self.num_heads, self.num_kv_heads,
+        )
         out = out * torch.sigmoid(gate.reshape(n, -1))
         return self.o_proj(out)
-
-    def _attend(self, query, key, value, context):
-        scale = self.head_dim ** -0.5
-        if not query.is_cuda:
-            return self._eager(query, key, value, scale)
-        from flash_attn import flash_attn_varlen_func, flash_attn_with_kvcache
-        if context.is_prefill:
-            k, v = (self.k_cache, self.v_cache) if context.block_tables is not None else (key, value)
-            out = flash_attn_varlen_func(
-                query, k, v,
-                context.cu_seqlens_q, context.cu_seqlens_k,
-                context.max_seqlen_q, context.max_seqlen_k,
-                softmax_scale=scale, causal=True, block_table=context.block_tables,
-            )
-        else:
-            out = flash_attn_with_kvcache(
-                query.unsqueeze(1), self.k_cache, self.v_cache,
-                cache_seqlens=context.context_lens, block_table=context.block_tables,
-                softmax_scale=scale, causal=True,
-            )
-        return out.view(query.size(0), -1)
-
-    def _eager(self, query, key, value, scale):
-        # query: [tokens, heads, dim]，单条序列的因果注意力，给没有 CUDA 时用。
-        q = query.transpose(0, 1)
-        repeat = self.num_heads // self.num_kv_heads
-        k = key.transpose(0, 1).repeat_interleave(repeat, dim=0)
-        v = value.transpose(0, 1).repeat_interleave(repeat, dim=0)
-        score = torch.matmul(q, k.transpose(-2, -1)) * scale
-        causal = torch.ones(score.shape[-2:], device=score.device, dtype=torch.bool).tril()
-        score = score.masked_fill(~causal, float("-inf"))
-        out = torch.matmul(torch.softmax(score, dim=-1), v)
-        return out.transpose(0, 1).contiguous().view(query.size(0), -1)
 
 
 class Qwen3_5GatedDeltaNet(nn.Module):
@@ -277,7 +199,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         if repeat > 1:
             query = query.repeat_interleave(repeat, dim=2)
             key = key.repeat_interleave(repeat, dim=2)
-        kernel_out = _gated_delta_rule(
+        kernel_out = gated_delta_rule(
             query, key, value, g, beta,
             initial_state=recurrent,
             output_final_state=seq is not None,
