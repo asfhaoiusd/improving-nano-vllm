@@ -22,7 +22,8 @@ class Block:
         self.token_ids = []
 
 class BlockManager:
-    def __init__(self, num_blocks:int, block_size:int):
+    def __init__(self, num_blocks:int, block_size:int, enable_prefix_cache=True):
+        self.enable_prefix_cache = enable_prefix_cache
         self.block_size = block_size
         self.blocks:list[Block] = [Block(i) for i in range(num_blocks)]
         self.hash_to_block_id:dict[int, int] = dict()
@@ -56,8 +57,11 @@ class BlockManager:
     #调度器先那这个函数检查能否分配新的block，能分配多少个
     def can_allocate(self, seq:Sequence) -> int:
         h = -1
-        num_cache_blocks = 0
+        num_cached_blocks = 0
         num_new_blocks = seq.num_blocks
+        # DeltaNet 还没有与 KV 块对应的递推状态快照，不能跳过前缀。
+        if not self.enable_prefix_cache:
+            return 0 if len(self.free_block_ids) >= num_new_blocks else -1
         for i in range(seq.num_blocks - 1):
             token_ids = seq.block(i)
             h = self.compute_hash(token_ids, h)
@@ -71,7 +75,7 @@ class BlockManager:
                 num_new_blocks -= 1
         if len(self.free_block_ids) < num_new_blocks:
             return -1
-        return num_cache_blocks     
+        return num_cached_blocks
 
     #能分配多少个，就分配多少个，然后写到block_table中
     def allocate(self, seq:Sequence, num_cached_blocks:int):
@@ -103,6 +107,9 @@ class BlockManager:
                 self._deallocate_block(block_id)
         seq.num_cached_tokens = 0
         seq.block_table.clear()
+        if hasattr(seq, "linear_conv"):
+            seq.linear_conv.clear()
+            seq.linear_recurrent.clear()
     
     #天才一般的设计
     def can_append(self, seq:Sequence) -> bool:
@@ -114,6 +121,8 @@ class BlockManager:
     
     # 给scheduler调来的token的kvcache打上hash值，供以后的前缀复用。
     def hash_blocks(self, seq:Sequence):
+        if not self.enable_prefix_cache:
+            return
         start = seq.num_cached_tokens // self.block_size
         end = (seq.num_cached_tokens + seq.num_scheduled_tokens) // self.block_size
         if start == end:return

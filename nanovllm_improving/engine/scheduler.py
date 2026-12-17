@@ -10,7 +10,9 @@ class Scheduler:
         self.max_num_batched_tokens = config.max_num_batched_tokens
         self.eos = config.eos
         self.block_size = config.kvcache_block_size
-        self.block_manager = BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)
+        layers = getattr(getattr(config, "hf_config", None), "layer_types", ())
+        self.block_manager = BlockManager(config.num_kvcache_blocks, self.block_size,
+                                          enable_prefix_cache="linear_attention" not in layers)
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
 
@@ -24,7 +26,7 @@ class Scheduler:
         seq.status = SequenceStatus.WAITING
         seq.is_prefill = True
         self.block_manager.deallocate(seq)
-        self.waiting.popleft(seq)
+        self.waiting.appendleft(seq)
 
     # def schedule(self) -> tuple[List[Sequence], bool]:
     #     scheduled_seqs = []
@@ -98,7 +100,8 @@ class Scheduler:
                     self.preempt(self.running.pop())
                 else:
                     self.preempt(seq)
-            
+                    break
+
             else:
                 seq.num_scheduled_tokens = 1
                 seq.is_prefill = False

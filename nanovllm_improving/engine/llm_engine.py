@@ -12,18 +12,19 @@ from nanovllm_improving.engine.scheduler import Scheduler
 from nanovllm_improving.engine.model_runner import ModelRunner
 
 class LLMEngine:
-    def __init__(self, model, *kwargs):
+    def __init__(self, model, **kwargs):
           #提取Config中的字段， 过滤config中可能没有的数据
-          config_fields = {field.name for field in field(Config)}
+          config_fields = {field.name for field in fields(Config)}
           config_kwargs = {k:v for k, v in kwargs.items() if k in config_fields}  
           config = Config(model, **config_kwargs)
-          Sequence.block_size = config.kvcached_block_size
+          Sequence.block_size = config.kvcache_block_size
+          self.seqs = {}
           self.ps = []
           self.events = []
           ctx = mp.get_context("spawn")
           for i in range(1, config.tensor_parallel_size):
             event = ctx.Event()
-            processs = ctx.Process(target = ModelRunner, args = (config, i, event))
+            process = ctx.Process(target = ModelRunner, args = (config, i, event))
             process.start()
             self.ps.append(process)
             self.events.append(event)
@@ -46,6 +47,7 @@ class LLMEngine:
             prompt = self.tokenizer.encode(prompt)
         seq = Sequence(prompt, sampling_params)
         self.scheduler.add(seq)
+        self.seqs[seq.seq_id] = seq
         return seq.seq_id
 
     def is_finished(self):
@@ -60,9 +62,9 @@ class LLMEngine:
     #     return outputs, num_tokens
 
     def step(self):
-        prefill_seqs, decode_seqs = self.scheduler_schedule()
+        prefill_seqs, decode_seqs = self.scheduler.schedule()
         outputs = []
-        prefill_tokens = decode.tokens = 0
+        prefill_tokens = decode_tokens = 0
         prefill_time = decode_time = 0
         if decode_seqs:
             t = perf_counter()
@@ -76,9 +78,9 @@ class LLMEngine:
             )
 
         if prefill_seqs:
-            prefill_tokens = sum(seq.num_schedule_tokens for seq in prefill_seqs)
+            prefill_tokens = sum(seq.num_scheduled_tokens for seq in prefill_seqs)
             t = perf_counter()
-            token_ids = self.model_runner.call("run", prefill, True)
+            token_ids = self.model_runner.call("run", prefill_seqs, True)
             self.scheduler.postprocess(prefill_seqs, token_ids, True)
             prefill_time = perf_counter() - t
             outputs.extend(
@@ -88,10 +90,10 @@ class LLMEngine:
         return outputs, prefill_tokens, decode_tokens, prefill_time, decode_time
 
     #流式生成
-    def stream(self, prompt, sampling_params):
+    def stream(self, prompts, sampling_params):
         if not isinstance(sampling_params, list):
             sampling_params = [sampling_params] * len(prompts)
-        seqs = [self.seqs[self.add_seqence(prompt, sq)] for prompt, sq in zip(prompts, sampling_params)]
+        seqs = [self.seqs[self.add_sequence(prompt, sq)] for prompt, sq in zip(prompts, sampling_params)]
         seen = {seq.seq_id: 0 for seq in seqs}
         while not self.is_finished():
             stats = self.step()
@@ -101,17 +103,20 @@ class LLMEngine:
                 for token_id in new_ids:
                     yield seq.seq_id, token_id
             yield "stats", stats
+            for seq_id, _ in stats[0]:
+                self.seqs.pop(seq_id, None)
+            seqs = [seq for seq in seqs if not seq.is_finished]
 
     def generate(
         self,
         prompts: list[str] | list[list[int]],
         sampling_params: SamplingParams | list[SamplingParams],
         use_tqdm: bool = True,
-    ) -> list[str]:
+    ) -> list[dict]:
         pbar = tqdm(total=len(prompts), desc="Generating", dynamic_ncols=True, disable=not use_tqdm)
         collected = {}
         finished = set()
-        prefill_throught = decode_throught = 0
+        prefill_throughput = decode_throughput = 0
         for item in self.stream(prompts, sampling_params):
             if item[0] == "stats":
                 _, prefill_tokens, decode_tokens, prefill_time, decode_time = item[1]
