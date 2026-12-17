@@ -19,7 +19,15 @@ class Config:
     num_kvcache_blocks: int = -1
     kv_cache_dtype: str = "auto"
 
+    attention_backend: str = "auto"
+    speculative: bool = False
+    mixed_prefill_tokens: int = 4096
+
     def __post_init__(self):
+        if self.mixed_prefill_tokens < 0:
+            raise ValueError("mixed_prefill_tokens must be nonnegative")
+        if self.speculative and self.tensor_parallel_size != 1:
+            raise ValueError("MTP requires one GPU")
         if self.kv_cache_dtype not in ("auto", "int8"):
             raise ValueError("kv_cache_dtype must be auto or int8")
         assert self.kvcache_block_size % 256 == 0

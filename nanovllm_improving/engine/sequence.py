@@ -25,6 +25,7 @@ class Sequence:
         self.num_prompt_tokens = len(token_ids)
         self.num_cached_tokens = 0
         self.num_scheduled_tokens = 0
+        self.draft_token = None
         self.block_table = []
         self.linear_row = None
         self.linear_conv = {}

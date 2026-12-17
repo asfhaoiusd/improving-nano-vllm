@@ -6,7 +6,9 @@ from nanovllm_improving.engine.block_manager import BlockManager
 
 class Scheduler:
     def __init__(self, config:Config):
+        self.accepted = self.proposed = 0
         self.max_num_seqs = config.max_num_seqs
+        self.mixed_prefill_tokens = getattr(config, "mixed_prefill_tokens", 4096)
         self.max_num_batched_tokens = config.max_num_batched_tokens
         self.eos = config.eos
         self.block_size = config.kvcache_block_size
@@ -113,13 +115,16 @@ class Scheduler:
             #保持队列顺序
             self.running.extendleft(reversed(decode_seqs))
 
-        #prefill
+        # 解码时单独限制预填充，纯预填充仍能用满预算。
+        limit = self.max_num_batched_tokens
+        if decode_seqs and self.mixed_prefill_tokens:
+            limit = min(limit, num_batch_tokens + self.mixed_prefill_tokens)
         # 限制首轮递推状态的临时分配，后续 decode 仍可使用全部并发槽。
         while (self.waiting and len(prefill_seqs) < 128
                and len(decode_seqs) + len(prefill_seqs) < self.max_num_seqs):
             seq = self.waiting[0]
-            ramaining = self.max_num_batched_tokens - num_batch_tokens
-            if ramaining == 0:
+            remaining = limit - num_batch_tokens
+            if remaining == 0:
                 break
             if not seq.block_table:
                num_cached_blocks = self.block_manager.can_allocate(seq)
@@ -129,13 +134,17 @@ class Scheduler:
             else:
                 num_tokens = seq.num_tokens - seq.num_cached_tokens
             
-            if ramaining < num_tokens and prefill_seqs:
+            # 已有短请求可完成时，不让后面的大段输入推迟它的首 token。
+            if (prefill_seqs and self.mixed_prefill_tokens
+                    and num_batch_tokens <= self.mixed_prefill_tokens < num_tokens):
+                break
+            if remaining < num_tokens and prefill_seqs:
                 break
             
             if not seq.block_table:
                 self.block_manager.allocate(seq, num_cached_blocks)
 
-            seq.num_scheduled_tokens = min(num_tokens, ramaining)
+            seq.num_scheduled_tokens = min(num_tokens, remaining)
             num_batch_tokens += seq.num_scheduled_tokens
             #要算的和已有的加起来等于总数时
             if seq.num_cached_tokens + seq.num_scheduled_tokens == seq.num_tokens:
@@ -146,15 +155,25 @@ class Scheduler:
 
         return prefill_seqs, decode_seqs
 
-    def postprocess(self, seqs: list[Sequence], token_ids: list[int], is_prefill:bool):
-            for seq, token_id in zip(seqs, token_ids):
-                self.block_manager.hash_blocks(seq)
-                seq.num_cached_tokens += seq.num_scheduled_tokens
-                seq.num_scheduled_tokens = 0
-                if is_prefill and seq.num_cached_tokens < seq.num_tokens:
-                    continue
+    def postprocess(self, seqs, token_ids, is_prefill):
+        for seq, result in zip(seqs, token_ids):
+            self.block_manager.hash_blocks(seq)
+            seq.num_cached_tokens += seq.num_scheduled_tokens
+            seq.num_scheduled_tokens = 0
+            if is_prefill and seq.num_cached_tokens < seq.num_tokens:
+                continue
+            if isinstance(result, list):
+                first, bonus, seq.draft_token = result
+                tokens = [first, bonus] if bonus >= 0 else [first]
+            else:
+                tokens = [result]
+            for i, token_id in enumerate(tokens):
+                if i:
+                    self.accepted += 1
+                    seq.num_cached_tokens += 1
                 seq.append_token(token_id)
                 if (not seq.ignore_eos and token_id == self.eos) or seq.num_completion_tokens == seq.max_tokens:
                     seq.status = SequenceStatus.FINISHED
                     self.block_manager.deallocate(seq)
                     self.running.remove(seq)
+                    break

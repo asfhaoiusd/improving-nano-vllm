@@ -3,9 +3,10 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from nanovllm_improving.kernel import attention, causal_conv1d_fn, causal_conv1d_update, gated_delta_rule
+from nanovllm_improving.kernel import attention, causal_conv1d_update, gated_delta_rule
 from nanovllm_improving.utils.context import get_context
-from nanovllm_improving.kernel.norm import rms_norm
+from nanovllm_improving.kernel.conv import prefill_conv
+from nanovllm_improving.kernel.norm import rms_norm, gated_rms_norm, silu_mul_
 
 
 def _text_config(config):
@@ -32,6 +33,9 @@ class Qwen3_5RMSNormGated(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x, gate):
+        if (x.is_cuda and x.is_contiguous() and gate.is_contiguous() and x.size(-1) == 128
+                and x.dtype == self.weight.dtype and not torch.is_grad_enabled() and get_context().is_prefill):
+            return gated_rms_norm(x, gate, self.weight, self.eps)
         out = x.float() * torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + self.eps)
         out = self.weight * out.type_as(x)
         return out * F.silu(gate.float()).type_as(x)
@@ -98,6 +102,8 @@ class Qwen3_5MLP(nn.Module):
         self.down_proj = nn.Linear(config.intermediate_size, config.hidden_size, bias=False)
 
     def forward(self, x):
+        if x.is_cuda and not torch.is_grad_enabled() and get_context().is_prefill:
+            return self.down_proj(silu_mul_(self.gate_proj(x), self.up_proj(x)))
         return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
@@ -133,7 +139,7 @@ class Qwen3_5Attention(nn.Module):
         context = get_context()
         out = attention(
             query, key, value, self.k_cache, self.v_cache, context,
-            self.num_heads, self.num_kv_heads, self.k_scale, self.v_scale,
+            self.num_heads, self.num_kv_heads, self.k_scale, self.v_scale, getattr(self, "backend", "fa2"),
         )
         out = out * torch.sigmoid(gate.reshape(n, -1))
         return self.o_proj(out)
@@ -185,8 +191,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
     def forward(self, hidden):
         ctx = get_context()
         if not ctx.is_prefill and ctx.slot_mapping is not None:
-            n = len(hidden)
-            out, _, state = self._batch(hidden[:, None], self.conv[:n], self.recurrent[:n], True)
+            n = len(ctx.context_lens)
+            out, _, state = self._batch(hidden.view(n, -1, hidden.size(-1)), self.conv[:n], self.recurrent[:n], True)
             self.recurrent[:n].copy_(state)
             return out
         if not ctx.seqs:
@@ -219,14 +225,15 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         beta = self.in_proj_b(hidden).sigmoid()
         g = -self.A_log.float().exp() * F.softplus(self.in_proj_a(hidden).float() + self.dt_bias)
         weight = self.conv1d.weight.squeeze(1)
-        if decode:
+        if decode and seq_len == 2:
+            first = causal_conv1d_update(mixed[:, :, :1].contiguous(), conv_state, weight, None, "silu")
+            next_conv = conv_state.clone()
+            second = causal_conv1d_update(mixed[:, :, 1:].contiguous(), next_conv, weight, None, "silu")
+            mixed = torch.cat((first, second), dim=2)
+        elif decode:
             mixed = causal_conv1d_update(mixed, conv_state, weight, None, "silu")
         else:
-            if conv_state is not None:
-                mixed = torch.cat((conv_state, mixed), dim=-1)
-            width = self.conv_kernel_size - 1
-            conv_state = F.pad(mixed, (width - mixed.size(-1), 0)).contiguous()
-            mixed = causal_conv1d_fn(mixed, weight, None, "silu")[:, :, -seq_len:]
+            mixed, conv_state = prefill_conv(mixed, weight, conv_state)
         mixed = mixed.transpose(1, 2)
         query, key, value = torch.split(mixed, [self.key_dim, self.key_dim, self.value_dim], dim=-1)
         query = query.view(batch, seq_len, self.num_k_heads, self.head_k_dim)
@@ -236,12 +243,17 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         if repeat > 1:
             query = query.repeat_interleave(repeat, dim=2)
             key = key.repeat_interleave(repeat, dim=2)
-        kernel_out = gated_delta_rule(
-            query, key, value, g, beta,
-            initial_state=recurrent,
-            output_final_state=True,
-            decode=decode,
-        )
+        if decode and seq_len == 2:
+            # 第一行一定提交，候选行只在主模型接受后提交。
+            args = (query, key, value, g, beta)
+            first, state = gated_delta_rule(*(t[:, :1].contiguous() for t in args),
+                                            recurrent, True, True)
+            second, candidate = gated_delta_rule(*(t[:, 1:].contiguous() for t in args),
+                                                 state.clone(), True, True)
+            get_context().pending.extend(((conv_state, next_conv), (recurrent, candidate)))
+            kernel_out = torch.cat((first, second), 1), state
+        else:
+            kernel_out = gated_delta_rule(query, key, value, g, beta, recurrent, True, decode)
         out = self.norm(kernel_out[0].reshape(-1, self.head_v_dim), z.reshape(-1, self.head_v_dim))
         return self.out_proj(out.view(batch * seq_len, -1)), conv_state, kernel_out[1]
 
@@ -289,14 +301,32 @@ class Qwen3_5TextModel(nn.Module):
         return self.norm(hidden)
 
 
+class QwenMTP(nn.Module):
+    def __init__(self, config):
+        super().__init__()
+        dim = config.hidden_size
+        self.fc = nn.Linear(2 * dim, dim, bias=False)
+        self.pre_fc_norm_embedding = Qwen3_5RMSNorm(dim, eps=config.rms_norm_eps)
+        self.pre_fc_norm_hidden = Qwen3_5RMSNorm(dim, eps=config.rms_norm_eps)
+        self.layers = nn.ModuleList([Qwen3_5DecoderLayer(config, config.layer_types.index("full_attention"))])
+        self.norm = Qwen3_5RMSNorm(dim, eps=config.rms_norm_eps)
+
+    def forward(self, language_model, ids, hidden, positions):
+        emb = self.pre_fc_norm_embedding(language_model.embed_tokens(ids))
+        x = self.fc(torch.cat((emb, self.pre_fc_norm_hidden(hidden)), -1))
+        return self.norm(self.layers[0](x, *language_model.rotary_emb(x, positions)))
+
+
 class Qwen3_5ForConditionalGeneration(nn.Module):
     # 权重名对齐 Hugging Face 的 Qwen3.5 多模态检查点。视觉塔不建，加载时跳过。
-    def __init__(self, config):
+    def __init__(self, config, speculative=False):
         super().__init__()
         text = _text_config(config)
         self.model = nn.Module()
         self.model.language_model = Qwen3_5TextModel(text)
         self.lm_head = nn.Linear(text.hidden_size, text.vocab_size, bias=False)
+        if speculative:
+            self.mtp = QwenMTP(text)
         if text.tie_word_embeddings:
             self.lm_head.weight = self.model.language_model.embed_tokens.weight
 
