@@ -17,7 +17,7 @@ def load_model(model: nn.Module, path: str):
     for file in glob(os.path.join(path, "*.safetensors")):
         with safe_open(file, "pt", "cpu") as f:
             for weight_name in f.keys():
-                # 视觉塔和 MTP 不在文本推理图里。
+                # 跳过视觉塔和未启用的 MTP 权重。
                 if weight_name not in param_names and not any(k in weight_name for k in packed_modules_mapping):
                     continue
                 loaded.add(weight_name)

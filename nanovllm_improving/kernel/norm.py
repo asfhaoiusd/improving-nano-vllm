@@ -37,3 +37,40 @@ def rms_norm(x, weight, eps, cos=None, sin=None):
         enable_fp_fusion=False,
     )
     return out
+
+
+@triton.jit
+def _gated_rms(X, G, W, Y, eps, rows, D: tl.constexpr):
+    r = tl.program_id(0) * 16 + tl.arange(0, 16)
+    j = tl.arange(0, D)
+    idx = r[:, None] * D + j[None, :]
+    valid = r[:, None] < rows
+    x = tl.load(X + idx, valid, 0.).to(tl.float32)
+    g = tl.load(G + idx, valid, 0.).to(tl.float32)
+    w = tl.load(W + j)
+    inv = tl.rsqrt(tl.sum(x * x, axis=1) / D + eps)
+    # 与原实现一致，归一化和乘权重后分别舍入到模型精度。
+    y = (x * inv[:, None]).to(X.dtype.element_ty) * w[None, :]
+    tl.store(Y + idx, y.to(tl.float32) * (g * tl.sigmoid(g)), valid)
+
+
+def gated_rms_norm(x, gate, weight, eps):
+    rows, dim = x.shape
+    out = torch.empty_like(x)
+    _gated_rms[(triton.cdiv(rows, 16),)](x, gate, weight, out, eps, rows, dim)
+    return out
+
+
+@triton.jit
+def _silu_mul(G, U, n, BLOCK: tl.constexpr):
+    idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    g = tl.load(G + idx, idx < n, 0.).to(tl.float32)
+    u = tl.load(U + idx, idx < n, 0.)
+    act = (g * tl.sigmoid(g)).to(G.dtype.element_ty)
+    tl.store(G + idx, act * u, idx < n)
+
+
+def silu_mul_(gate, up):
+    # gate 是投影产生的临时张量，复用其存储。
+    _silu_mul[(triton.cdiv(gate.numel(), 1024),)](gate, up, gate.numel(), 1024)
+    return gate

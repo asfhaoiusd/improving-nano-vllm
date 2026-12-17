@@ -6,6 +6,10 @@
 
 ## H100 单卡推理
 
+[长序列与多请求实测](study_document/H100-long.md)覆盖 2K、8K、32K 输入和 1、8、32 条请求，附原始数据和复现命令。
+
+[查看推理加速实测汇总](study_document/H100-performance.md)，对比单请求、各项算子优化、版本升级和大批量吞吐。
+
 `dev_lu_h100` 已实测 Qwen3.5-9B 文本生成。详见 [自 7fd82ba 以来的代码改动、测试条件与性能数据](study_document/H100.md)。
 
 在配好 PyTorch、FlashAttention 2 和 [H100 可选依赖](pyproject.toml) 的环境中执行以下命令。将模型路径换成本地包含配置、分词器和权重分片的目录。
@@ -18,17 +22,27 @@ python run_9b.py --model "$MODEL" --kv-cache-dtype int8 --batch-size 768 --promp
 
 `prompts.txt` 每个非空行是一条请求。默认使用模型原生 KV 精度，添加 `--eager` 可关闭解码图。并发上限会根据实际请求数和显存预算下调。
 
+## FlashAttention 3 与单步 MTP
+
+```bash
+python run_9b.py --attention-backend fa3 --speculative "从1数到100，用逗号分隔。"
+python bench_9b.py --attention-backend fa3 --speculative --batches 1 2 4 --output 128
+python check_mtp.py
+```
+
+默认 `--attention-backend auto` 在 Hopper 上优先使用可导入的 `_vllm_fa3_C` 扩展（37 参数版 fwd）。当前机器通过 nanovllm 环境的软链接复用主环境 vLLM 的 `vllm_flash_attn/_vllm_fa3_C.abi3.so`，无需启动服务。该扩展依赖匹配的 PyTorch 和 CUDA，单独安装 flash-attn 2 不包含它。自动模式找不到兼容扩展时回退到 FA2，显式指定 fa3 时会报错。可用 `--attention-backend fa2` 对照。INT8 KV 的 decode 仍由 Triton 执行。
+
+投机解码默认关闭。开启后需要带一层 mtp 权重的 Qwen3.5 文本模型，限单卡，最多同时运行 16 条请求以控制临时递推状态开销。MTP 用主模型隐状态和下一个 token 的嵌入预测一个候选。主模型并行验证两个位置，第一位置按原温度采样，匹配候选时才输出第二位置的采样结果并提交对应的卷积和递推状态。拒绝时下轮覆盖无效的 KV 槽位。跨页、剩余输出不足或调度预算不足时整批退回单步。随机采样消耗的随机数会变化，同种子不保证逐字相同。
+
+`check_mtp.py` 用低温数数任务比较单步、强制拒绝和正常投机的输出，覆盖分块 prefill、分页边界及换批。吞吐增益受候选接受率影响，大批量请另测普通模式。
+
 ## 调度：decode 优先的分块 prefill
 
-原来的 `schedule` 一轮只做一件事。`waiting` 里还有没算完的 prompt，就只排 prefill 并返回；空了才排 decode。长 prompt 会把正在生成的短请求整轮挡住。
+流式生成先交付本轮解码结果，再执行预填充。两阶段共用 `max_num_batched_tokens`。有解码请求时，预填充默认每轮最多处理 4096 个 token，纯预填充时仍可用满全局预算。队首先到的短请求可以先完成，无需等待后续长输入一起运行。
 
-现在同一轮先给 `running` 里的每条序列排 1 个新 token，这些 token 计入 `max_num_batched_tokens`。剩下的预算再交给原来的分块 prefill。队首 prompt 比剩余预算长，并且本轮 prefill 名单还是空的，就只算放得下的那一段，没算完的留在 `waiting`。正在 decode 的序列不算进「已经排过别人」，否则长 prompt 在有人生成时永远拆不开。
+`bench_9b.py` 和 `run_9b.py` 可用 `--mixed-prefill-tokens` 调整上限，设为 0 可关闭新增的混合预算和长短分批策略。Python 接口使用 `LLM(..., mixed_prefill_tokens=4096)`。详见[实测对照与复现命令](study_document/H100-long.md#预填充算子和混合调度优化前后)。
 
-Prefill 和 decode 仍然分两次前向。先 `call("run", decode_seqs, False)`，再 `call("run", prefill_seqs, True)`。两种注意力不合成一个 kernel。CUDA graph 只服务 decode。一条 decode 占 1 个 token 预算，判断写在 `popleft` 之前。本轮排上的序列用 `extendleft(reversed(decode_seqs))` 放回 `running` 队头，放在整个 decode 循环结束之后，只放一次。
-
-纸面验收在 `check_schedule.py`。预算为 8，两条正在生成的序列各得到 1 个 token，一条还剩 12 个 token 的 prompt 只 prefill 6 个，并留在等待队列。
-
-进度条按这一轮真正跑过的阶段更新。`step` 分开返回 prefill 的 token 数、decode 的序列数和各自的耗时。只跑了一种时，另一行保持上一次的值。
+进度条按这一轮真正跑过的阶段更新。`step` 分开返回 prefill 的 token 数、decode 实际输出的 token 数和各自的耗时。只跑了一种时，另一行保持上一次的值。
 
 ## 模型：Qwen3.5 文本主干
 
@@ -61,5 +75,5 @@ PYTHONPATH=. python check_schedule.py
 
 这些写在 `study_document/` 里，代码还没作为可运行的结果收进上面的路径。
 
-- 视觉输入。图像先过视觉塔，再按 `image_token_id` 填进语言嵌入。decode 不再跑视觉塔。Qwen3.5-4B 的 deepstack 索引是空的，先不做。视频和 MTP 先不做。
+- 视觉输入。图像先过视觉塔，再按 `image_token_id` 填进语言嵌入。decode 不再跑视觉塔。Qwen3.5-4B 的 deepstack 索引是空的，先不做。视频暂未接入。
 - 采样截断、前缀钉住、按已生成长度选择抢占对象、空闲块按最近使用淘汰、写时复制、抢占时把 KV 换到 CPU、投机解码。块大小保持 256。

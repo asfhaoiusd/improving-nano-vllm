@@ -61,51 +61,53 @@ class LLMEngine:
     #     outputs = [(seq.seq_id, seq.completion_token_ids) for seq in seqs if seps.is_finished]
     #     return outputs, num_tokens
 
-    def step(self):
+    def _step_events(self):
         prefill_seqs, decode_seqs = self.scheduler.schedule()
         outputs = []
-        prefill_tokens = decode_tokens = 0
+        prefill_tokens = sum(s.num_scheduled_tokens for s in prefill_seqs)
+        decode_tokens = 0
         prefill_time = decode_time = 0
-        if decode_seqs:
-            t = perf_counter()
-            token_ids = self.model_runner.call("run", decode_seqs, False)
-            self.scheduler.postprocess(decode_seqs, token_ids, False)
-            decode_time = perf_counter() - t
-            decode_tokens = len(decode_seqs)
-            outputs.extend(
-                (seq.seq_id, seq.completion_token_ids)
-                for seq in decode_seqs if seq.is_finished
-            )
+        # 先交付已生成的 token，再运行可能耗时较长的预填充。
+        for seqs, is_prefill in ((decode_seqs, False), (prefill_seqs, True)):
+            if not seqs:
+                continue
+            start = perf_counter()
+            lengths = list(map(len, seqs))
+            if is_prefill:
+                results = self.model_runner.call("run", seqs, True)
+            else:
+                budget = self.scheduler.max_num_batched_tokens - prefill_tokens
+                results = self.model_runner.call("run", seqs, False, 2 * len(seqs) <= budget)
+                self.scheduler.proposed += self.model_runner.proposed
+            self.scheduler.postprocess(seqs, results, is_prefill)
+            if is_prefill:
+                prefill_time = perf_counter() - start
+            else:
+                decode_time = perf_counter() - start
+                decode_tokens = sum(map(len, seqs)) - sum(lengths)
+            for seq, previous in zip(seqs, lengths):
+                if seq.is_finished:
+                    outputs.append((seq.seq_id, seq.completion_token_ids))
+                for token_id in seq.token_ids[previous:]:
+                    yield seq.seq_id, token_id
+        yield "stats", (outputs, prefill_tokens, decode_tokens, prefill_time, decode_time)
 
-        if prefill_seqs:
-            prefill_tokens = sum(seq.num_scheduled_tokens for seq in prefill_seqs)
-            t = perf_counter()
-            token_ids = self.model_runner.call("run", prefill_seqs, True)
-            self.scheduler.postprocess(prefill_seqs, token_ids, True)
-            prefill_time = perf_counter() - t
-            outputs.extend(
-                (seq.seq_id, seq.completion_token_ids)
-                for seq in prefill_seqs if seq.is_finished
-            )
-        return outputs, prefill_tokens, decode_tokens, prefill_time, decode_time
+    def step(self):
+        for kind, result in self._step_events():
+            if kind == "stats":
+                return result
 
-    #流式生成
     def stream(self, prompts, sampling_params):
         if not isinstance(sampling_params, list):
             sampling_params = [sampling_params] * len(prompts)
-        seqs = [self.seqs[self.add_sequence(prompt, sq)] for prompt, sq in zip(prompts, sampling_params)]
-        seen = {seq.seq_id: 0 for seq in seqs}
+        for prompt, params in zip(prompts, sampling_params):
+            self.add_sequence(prompt, params)
         while not self.is_finished():
-            stats = self.step()
-            for seq in seqs:
-                new_ids = seq.token_ids[seq.num_prompt_tokens + seen[seq.seq_id]:]
-                seen[seq.seq_id] = seq.num_completion_tokens
-                for token_id in new_ids:
-                    yield seq.seq_id, token_id
-            yield "stats", stats
-            for seq_id, _ in stats[0]:
-                self.seqs.pop(seq_id, None)
-            seqs = [seq for seq in seqs if not seq.is_finished]
+            for kind, result in self._step_events():
+                yield kind, result
+                if kind == "stats":
+                    for seq_id, _ in result[0]:
+                        self.seqs.pop(seq_id, None)
 
     def generate(
         self,

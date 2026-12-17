@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import torch
 
 
@@ -13,6 +13,8 @@ class Context:
     context_lens: torch.Tensor | None = None
     block_tables: torch.Tensor | None = None
     seqs: list | None = None
+    verify: bool = False
+    pending: list = field(default_factory=list)
 
 _CONTEXT = Context()
 
