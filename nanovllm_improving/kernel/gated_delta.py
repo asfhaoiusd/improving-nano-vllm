@@ -60,6 +60,13 @@ def gated_delta_rule(query, key, value, g, beta, initial_state, output_final_sta
             except Exception:
                 _FLASH_QLA = False
     kernel = recurrent if decode else chunk
+    if decode:
+        try:
+            from fla.ops.gated_delta_rule import fused_recurrent_gated_delta_rule
+        except ImportError:
+            pass
+        else:
+            kernel = fused_recurrent_gated_delta_rule
     return kernel(
         query, key, value, g=g, beta=beta,
         initial_state=initial_state,

@@ -181,7 +181,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         g = -self.A_log.float().exp() * F.softplus(self.in_proj_a(hidden).float() + self.dt_bias)
         conv_state, recurrent = self._states(seq, mixed)
         weight = self.conv1d.weight.squeeze(1)
-        if decode and conv_state is not None:
+        if conv_state is not None and (decode or seq.num_cached_tokens):
             mixed = causal_conv1d_update(mixed, conv_state, weight, None, "silu")
         else:
             if conv_state is not None:
@@ -278,10 +278,14 @@ class Qwen3_5ForConditionalGeneration(nn.Module):
         self.model = nn.Module()
         self.model.language_model = Qwen3_5TextModel(text)
         self.lm_head = nn.Linear(text.hidden_size, text.vocab_size, bias=False)
-        self.lm_head.weight = self.model.language_model.embed_tokens.weight
+        if text.tie_word_embeddings:
+            self.lm_head.weight = self.model.language_model.embed_tokens.weight
 
     def forward(self, input_ids, positions):
         return self.model.language_model(input_ids, positions)
 
     def compute_logits(self, hidden):
+        context = get_context()
+        if context.is_prefill:
+            hidden = hidden[context.cu_seqlens_q[1:] - 1]
         return self.lm_head(hidden)

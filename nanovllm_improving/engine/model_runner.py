@@ -38,7 +38,7 @@ class ModelRunner:
         self.warmup_model()
         self.allocate_kv_cache()
         if not self.enforce_eager:
-           self.capture_cuadgraph()
+           self.capture_cudagraph()
         torch.set_default_device("cpu")
         torch.set_default_dtype(default_dtype)
 
@@ -60,7 +60,7 @@ class ModelRunner:
         if not self.enforce_eager:
             del self.graphs, self.graph_pool
         torch.cuda.synchronize()
-        dist.destory_process_group()
+        dist.destroy_process_group()
     
     #在子进程中进行
     def read_shm(self):
@@ -83,7 +83,7 @@ class ModelRunner:
         for event in self.event:
             event.set()
 
-    def call(self, method_name, args):
+    def call(self, method_name, *args):
         if self.world_size > 1 and self.rank == 0:
             self.write_shm(method_name, args)
         method = getattr(self, method_name, None)
@@ -104,7 +104,7 @@ class ModelRunner:
         num_seqs = min(max_num_batched_tokens // seq_len, self.config.max_num_seqs)
         seqs = [Sequence([0] * seq_len) for _ in range(num_seqs)]
         for seq in seqs:
-            seq.num_scheduled_token = seq_len
+            seq.num_scheduled_tokens = seq_len
         self.run(seqs, True)
         torch.cuda.empty_cache()
 
@@ -121,6 +121,8 @@ class ModelRunner:
         dtype = hf_config.dtype if isinstance(hf_config.dtype, torch.dtype) else getattr(torch, hf_config.dtype)
         block_bytes = 2 * num_full_layers * self.block_size * num_kv_heads * head_dim * dtype.itemsize
         config.num_kvcache_blocks = int(total * config.gpu_memory_utilization - used - peak + current) // block_bytes
+        max_blocks = config.max_num_seqs * ((config.max_model_len + self.block_size - 1) // self.block_size)
+        config.num_kvcache_blocks = min(config.num_kvcache_blocks, max_blocks)
         assert config.num_kvcache_blocks > 0
         self.kv_cache = torch.empty(
             2, num_full_layers, config.num_kvcache_blocks, self.block_size, num_kv_heads, head_dim,
@@ -204,7 +206,7 @@ class ModelRunner:
         slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         context_lens = torch.tensor(context_lens, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         block_tables = self.prepare_block_tables(seqs)
-        set_context(False, slot_mapping=slot_mapping, context_lens=context_lens, block_tables=block_tables, seqs=seqs)
+        set_context(False, cu_seqlens_q=torch.arange(len(seqs) + 1, device=input_ids.device), slot_mapping=slot_mapping, context_lens=context_lens, block_tables=block_tables, seqs=seqs)
         return input_ids, positions
     
     #为不同大小的batch记录不同的cudagraph
@@ -226,7 +228,7 @@ class ModelRunner:
 
         for bs in reverse(self.graph_bs):
             graph = torch.cuda.CUDAGraph()
-            set_context(False, slot_mapping=slot_mapping[:bs], context_lens=context_lens[:bs], block_tables=block_tables[:bs])
+            set_context(False, cu_seqlens_q=torch.arange(len(seqs) + 1, device=input_ids.device), slot_mapping=slot_mapping[:bs], context_lens=context_lens[:bs], block_tables=block_tables[:bs])
             # warmup
             outputs[:bs] = self.model(input_ids[:bs], positions[:bs])
             #capture
