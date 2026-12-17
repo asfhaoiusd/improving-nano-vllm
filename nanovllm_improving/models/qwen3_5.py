@@ -1,9 +1,11 @@
+from itertools import groupby
 import torch
 from torch import nn
 from torch.nn import functional as F
 
 from nanovllm_improving.kernel import attention, causal_conv1d_fn, causal_conv1d_update, gated_delta_rule
 from nanovllm_improving.utils.context import get_context
+from nanovllm_improving.kernel.norm import rms_norm
 
 
 def _text_config(config):
@@ -17,6 +19,8 @@ class Qwen3_5RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.zeros(dim))
 
     def forward(self, x):
+        if x.is_cuda and x.is_contiguous() and not torch.is_grad_enabled():
+            return rms_norm(x, self.weight, self.eps)
         out = x.float() * torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + self.eps)
         return (out * (1.0 + self.weight.float())).type_as(x)
 
@@ -110,6 +114,8 @@ class Qwen3_5Attention(nn.Module):
         self.o_proj = nn.Linear(self.num_heads * self.head_dim, config.hidden_size, bias=False)
         self.q_norm = Qwen3_5RMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.k_norm = Qwen3_5RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        self.register_buffer("k_scale", None, persistent=False)
+        self.register_buffer("v_scale", None, persistent=False)
         self.register_buffer("k_cache", torch.empty(0), persistent=False)
         self.register_buffer("v_cache", torch.empty(0), persistent=False)
 
@@ -117,18 +123,17 @@ class Qwen3_5Attention(nn.Module):
         n = hidden.size(0)
         q_gate = self.q_proj(hidden).view(n, self.num_heads, self.head_dim * 2)
         query, gate = q_gate.split(self.head_dim, dim=-1)
-        query = self.q_norm(query)
-        key = self.k_norm(self.k_proj(hidden).view(n, self.num_kv_heads, self.head_dim))
+        key = self.k_proj(hidden).view(n, self.num_kv_heads, self.head_dim)
         value = self.v_proj(hidden).view(n, self.num_kv_heads, self.head_dim)
-        query, key = _apply_rope(query, key, cos, sin)
+        if query.is_cuda and not torch.is_grad_enabled():
+            query = rms_norm(query, self.q_norm.weight, self.q_norm.eps, cos, sin)
+            key = rms_norm(key, self.k_norm.weight, self.k_norm.eps, cos, sin)
+        else:
+            query, key = _apply_rope(self.q_norm(query), self.k_norm(key), cos, sin)
         context = get_context()
-        if self.k_cache.numel():
-            slot = context.slot_mapping
-            self.k_cache.view(-1, self.num_kv_heads, self.head_dim)[slot] = key
-            self.v_cache.view(-1, self.num_kv_heads, self.head_dim)[slot] = value
         out = attention(
             query, key, value, self.k_cache, self.v_cache, context,
-            self.num_heads, self.num_kv_heads,
+            self.num_heads, self.num_kv_heads, self.k_scale, self.v_scale,
         )
         out = out * torch.sigmoid(gate.reshape(n, -1))
         return self.o_proj(out)
@@ -160,36 +165,68 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         self.in_proj_b = nn.Linear(config.hidden_size, self.num_v_heads, bias=False)
         self.in_proj_a = nn.Linear(config.hidden_size, self.num_v_heads, bias=False)
 
-    def forward(self, hidden):
-        context = get_context()
-        if context.cu_seqlens_q is None:
-            return self._one(hidden, None, decode=False)
-        bounds = context.cu_seqlens_q.tolist()
-        pieces = []
-        for i in range(len(bounds) - 1):
-            seq = None if context.seqs is None else context.seqs[i]
-            piece = hidden[bounds[i]:bounds[i + 1]]
-            pieces.append(self._one(piece, seq, decode=not context.is_prefill))
-        return torch.cat(pieces, dim=0)
+    def allocate_decode_state(self, capacity):
+        w = self.conv1d.weight
+        self.conv = w.new_zeros(capacity, self.conv_dim, self.conv_kernel_size - 1)
+        self.recurrent = w.new_zeros(capacity, self.num_v_heads, self.head_k_dim,
+                                     self.head_v_dim, dtype=torch.float32)
 
-    def _one(self, hidden, seq, decode: bool):
-        hidden = hidden.unsqueeze(0)
+    def bind_decode_state(self, seqs, start):
+        # 仅在换批时搬运状态。先收集所有旧行，避免重排覆盖仍在使用的行。
+        n, i = len(seqs), self.layer_idx
+        conv = torch.stack([seq.linear_conv[i] for seq in seqs])
+        state = torch.stack([seq.linear_recurrent[i] for seq in seqs])
+        self.conv[start:start+n].copy_(conv)
+        self.recurrent[start:start+n].copy_(state)
+        for row, seq in enumerate(seqs, start):
+            seq.linear_conv[i] = self.conv[row]
+            seq.linear_recurrent[i] = self.recurrent[row]
+
+    def forward(self, hidden):
+        ctx = get_context()
+        if not ctx.is_prefill and ctx.slot_mapping is not None:
+            n = len(hidden)
+            out, _, state = self._batch(hidden[:, None], self.conv[:n], self.recurrent[:n], True)
+            self.recurrent[:n].copy_(state)
+            return out
+        if not ctx.seqs:
+            return self._batch(hidden[None], None, None, False)[0]
+
+        # 相邻等长 prompt 合批，续块沿用对应序列的卷积尾部和递推状态。
+        pieces = []
+        start = 0
+        i = self.layer_idx
+        def group_key(seq):
+            return seq.num_scheduled_tokens, bool(seq.num_cached_tokens)
+        for (length, cached), group in groupby(ctx.seqs, group_key):
+            seqs = list(group)
+            end = start + length * len(seqs)
+            x = hidden[start:end].view(len(seqs), length, -1)
+            conv = torch.stack([s.linear_conv[i] for s in seqs]) if cached else None
+            state = torch.stack([s.linear_recurrent[i] for s in seqs]) if cached else None
+            out, conv, state = self._batch(x, conv, state, False)
+            for row, seq in enumerate(seqs):
+                seq.linear_conv[i] = conv[row]
+                seq.linear_recurrent[i] = state[row]
+            pieces.append(out)
+            start = end
+        return pieces[0] if len(pieces) == 1 else torch.cat(pieces)
+
+    def _batch(self, hidden, conv_state, recurrent, decode):
         batch, seq_len, _ = hidden.shape
         mixed = self.in_proj_qkv(hidden).transpose(1, 2)
         z = self.in_proj_z(hidden).view(batch, seq_len, self.num_v_heads, self.head_v_dim)
         beta = self.in_proj_b(hidden).sigmoid()
         g = -self.A_log.float().exp() * F.softplus(self.in_proj_a(hidden).float() + self.dt_bias)
-        conv_state, recurrent = self._states(seq, mixed)
         weight = self.conv1d.weight.squeeze(1)
-        if conv_state is not None and (decode or seq.num_cached_tokens):
+        if decode:
             mixed = causal_conv1d_update(mixed, conv_state, weight, None, "silu")
         else:
             if conv_state is not None:
-                tail = mixed[:, :, -(self.conv_kernel_size - 1):]
-                if tail.size(-1) < self.conv_kernel_size - 1:
-                    tail = F.pad(tail, (self.conv_kernel_size - 1 - tail.size(-1), 0))
-                conv_state.copy_(tail)
-            mixed = causal_conv1d_fn(mixed, weight, None, "silu")
+                mixed = torch.cat((conv_state, mixed), dim=-1)
+            width = self.conv_kernel_size - 1
+            conv_state = F.pad(mixed, (width - mixed.size(-1), 0)).contiguous()
+            mixed = causal_conv1d_fn(mixed, weight, None, "silu")[:, :, -seq_len:]
         mixed = mixed.transpose(1, 2)
         query, key, value = torch.split(mixed, [self.key_dim, self.key_dim, self.value_dim], dim=-1)
         query = query.view(batch, seq_len, self.num_k_heads, self.head_k_dim)
@@ -202,29 +239,11 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         kernel_out = gated_delta_rule(
             query, key, value, g, beta,
             initial_state=recurrent,
-            output_final_state=seq is not None,
+            output_final_state=True,
             decode=decode,
         )
-        if seq is not None:
-            seq.linear_recurrent[self.layer_idx] = kernel_out[1][0]
-        out = kernel_out[0]
-        out = self.norm(out.reshape(-1, self.head_v_dim), z.reshape(-1, self.head_v_dim))
-        return self.out_proj(out.view(seq_len, -1))
-
-    def _states(self, seq, mixed):
-        if seq is None:
-            return None, None
-        if not hasattr(seq, "linear_conv"):
-            seq.linear_conv = {}
-            seq.linear_recurrent = {}
-        conv = seq.linear_conv.get(self.layer_idx)
-        if conv is None:
-            conv = mixed.new_zeros(1, self.conv_dim, self.conv_kernel_size - 1)
-            seq.linear_conv[self.layer_idx] = conv
-        recurrent = seq.linear_recurrent.get(self.layer_idx)
-        if recurrent is not None:
-            recurrent = recurrent.unsqueeze(0)
-        return conv, recurrent
+        out = self.norm(kernel_out[0].reshape(-1, self.head_v_dim), z.reshape(-1, self.head_v_dim))
+        return self.out_proj(out.view(batch * seq_len, -1)), conv_state, kernel_out[1]
 
 
 class Qwen3_5DecoderLayer(nn.Module):

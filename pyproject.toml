@@ -19,6 +19,14 @@ dependencies = [
     "xxhash",
 ]
 
+[project.optional-dependencies]
+h100 = [
+    "transformers>=5.6.2,<6",
+    "causal-conv1d==1.7.0",
+    "flash-linear-attention==0.6.1",
+    "flash-qla==0.1.4",
+]
+
 [project.urls]
 Homepage="https://github.com/GeeeekExplorer/nano-vllm"
 

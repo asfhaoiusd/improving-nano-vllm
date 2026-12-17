@@ -108,6 +108,7 @@ class BlockManager:
         seq.num_cached_tokens = 0
         seq.block_table.clear()
         if hasattr(seq, "linear_conv"):
+            seq.linear_row = None
             seq.linear_conv.clear()
             seq.linear_recurrent.clear()
     

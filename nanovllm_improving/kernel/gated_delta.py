@@ -60,6 +60,19 @@ def gated_delta_rule(query, key, value, g, beta, initial_state, output_final_sta
             except Exception:
                 _FLASH_QLA = False
     kernel = recurrent if decode else chunk
+    if decode and initial_state is not None and torch.is_inference_mode_enabled():
+        # FLA 0.6.1 允许每个线程块原地更新自己负责的 FP32 状态切片。
+        try:
+            from fla.ops.gated_delta_rule.fused_recurrent import fused_recurrent_gated_delta_rule_fwd
+        except ImportError:
+            pass
+        else:
+            return fused_recurrent_gated_delta_rule_fwd(
+                query.contiguous(), key.contiguous(), value.contiguous(),
+                g=g.contiguous(), beta=beta.contiguous(), scale=key.size(-1) ** -0.5,
+                initial_state=initial_state, inplace_final_state=True,
+                output_final_state=True, use_qk_l2norm_in_kernel=True,
+            )
     if decode:
         try:
             from fla.ops.gated_delta_rule import fused_recurrent_gated_delta_rule

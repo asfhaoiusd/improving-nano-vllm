@@ -35,10 +35,18 @@ class ModelRunner:
         self.model = Qwen3_5ForConditionalGeneration(hf_config)
         load_model(self.model, config.model)
         self.sampler = Sampler()
+        self.linear_layers = [layer.linear_attn for layer in self.model.model.language_model.layers
+                              if hasattr(layer, "linear_attn")]
+        self.capacity = self.plan_capacity()
+        config.max_num_seqs = self.capacity
+        for layer in self.linear_layers:
+            layer.allocate_decode_state(self.capacity)
+        self.bound_seqs = ()
+        self.graphs = {}
         self.warmup_model()
         self.allocate_kv_cache()
         if not self.enforce_eager:
-           self.capture_cudagraph()
+            self.capture_cudagraph()
         torch.set_default_device("cpu")
         torch.set_default_dtype(default_dtype)
 
@@ -57,8 +65,7 @@ class ModelRunner:
             dist.barrier()
             if self.rank == 0:
                 self.shm.unlink()
-        if not self.enforce_eager:
-            del self.graphs, self.graph_pool
+        self.graphs.clear()
         torch.cuda.synchronize()
         dist.destroy_process_group()
     
@@ -100,13 +107,42 @@ class ModelRunner:
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
         max_num_batched_tokens, max_model_len = self.config.max_num_batched_tokens, self.config.max_model_len
-        seq_len = min(max_num_batched_tokens, max_model_len)
-        num_seqs = min(max_num_batched_tokens // seq_len, self.config.max_num_seqs)
-        seqs = [Sequence([0] * seq_len) for _ in range(num_seqs)]
-        for seq in seqs:
-            seq.num_scheduled_tokens = seq_len
-        self.run(seqs, True)
+        seq_len = min(max_num_batched_tokens, max_model_len, 512)
+        seq = Sequence([0] * seq_len)
+        seq.num_scheduled_tokens = seq_len
+        self.run([seq], True)
         torch.cuda.empty_cache()
+
+    def kv_vector_bytes(self):
+        hf = self.config.hf_config
+        if self.config.kv_cache_dtype == "int8":
+            return hf.head_dim + 4  # 每个向量一个 FP32 scale
+        return hf.head_dim * self.model.lm_head.weight.element_size()
+
+    def plan_capacity(self):
+        # 每条活跃序列都需要 FP32 递推状态、卷积尾部和完整上下文的分页 KV。
+        config = self.config
+        hf = config.hf_config
+        capacity = min(config.max_num_seqs, config.max_num_batched_tokens)
+        if not self.linear_layers:
+            return capacity
+        dtype_bytes = self.linear_layers[0].conv1d.weight.element_size()
+        state_bytes = sum(
+            layer.num_v_heads * layer.head_k_dim * layer.head_v_dim * 4
+            + layer.conv_dim * (layer.conv_kernel_size - 1) * dtype_bytes
+            for layer in self.linear_layers
+        )
+        blocks = (config.max_model_len + self.block_size - 1) // self.block_size
+        kv_bytes = (2 * hf.layer_types.count("full_attention") * blocks * self.block_size
+                    * (hf.num_key_value_heads // self.world_size) * self.kv_vector_bytes())
+        free, total = torch.cuda.mem_get_info()
+        # 额外留出一批 prefill 状态及激活、采样和图捕获的空间。
+        reserve = min(capacity, 128) * state_bytes + (2 << 30)
+        budget = free - int(total * (1 - config.gpu_memory_utilization)) - reserve
+        limit = budget // (state_bytes + kv_bytes)
+        if limit < 1:
+            raise RuntimeError("Insufficient GPU memory for KV and DeltaNet states")
+        return min(capacity, limit)
 
     def allocate_kv_cache(self):
         config = self.config
@@ -119,20 +155,32 @@ class ModelRunner:
         head_dim = hf_config.head_dim
         num_full_layers = sum(layer == "full_attention" for layer in hf_config.layer_types)
         dtype = hf_config.dtype if isinstance(hf_config.dtype, torch.dtype) else getattr(torch, hf_config.dtype)
-        block_bytes = 2 * num_full_layers * self.block_size * num_kv_heads * head_dim * dtype.itemsize
+        block_bytes = 2 * num_full_layers * self.block_size * num_kv_heads * self.kv_vector_bytes()
         config.num_kvcache_blocks = int(total * config.gpu_memory_utilization - used - peak + current) // block_bytes
         max_blocks = config.max_num_seqs * ((config.max_model_len + self.block_size - 1) // self.block_size)
         config.num_kvcache_blocks = min(config.num_kvcache_blocks, max_blocks)
         assert config.num_kvcache_blocks > 0
-        self.kv_cache = torch.empty(
-            2, num_full_layers, config.num_kvcache_blocks, self.block_size, num_kv_heads, head_dim,
-            dtype=dtype, device="cuda",
-        )
+        shape = (2, num_full_layers, config.num_kvcache_blocks)
+        quantized = config.kv_cache_dtype == "int8"
+        if quantized:
+            if (dtype != torch.bfloat16 or head_dim != 256 or num_kv_heads not in (1, 2, 4, 8, 16)
+                    or hf_config.num_attention_heads % hf_config.num_key_value_heads
+                    or hf_config.num_attention_heads // hf_config.num_key_value_heads > 16):
+                raise ValueError("INT8 KV requires BF16, head_dim=256 and supported GQA dimensions")
+            layout = (*shape, num_kv_heads, self.block_size)
+            self.kv_scales = torch.empty(layout, dtype=torch.float32, device="cuda")
+            dtype = torch.int8
+        else:
+            layout = (*shape, self.block_size, num_kv_heads)
+        self.kv_cache = torch.empty((*layout, head_dim), dtype=dtype, device="cuda")
         layer_id = 0
         for module in self.model.modules():
             if hasattr(module, "k_cache") and hasattr(module, "v_cache"):
                 module.k_cache = self.kv_cache[0, layer_id]
                 module.v_cache = self.kv_cache[1, layer_id]
+                if quantized:
+                    module.k_scale = self.kv_scales[0, layer_id]
+                    module.v_scale = self.kv_scales[1, layer_id]
                 layer_id += 1
 
     #将表格长度填充到一样长度
@@ -188,67 +236,64 @@ class ModelRunner:
         set_context(True, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, slot_mapping, None, block_tables, seqs)
         return input_ids, positions
 
-    # 准备每条序列这一个新 token 的输入，以及它要写入的 KV 槽位。
-    def prepare_decode(self, seqs:list[Sequence]):
-        input_ids = []
-        positions = []
-        slot_mapping = []
-        context_lens = []
-        for seq in seqs:
-            input_ids.append(seq.last_token)
-            positions.append(len(seq) - 1)
-            context_lens.append(len(seq))
-            #算出 decode 这一步那个新 token 的 KV 该写进哪一格，每条序列只追加一个槽位号
-            slot_mapping.append(seq.block_table[-1] * self.block_size + seq.last_block_num_tokens - 1)
-        # non_blocking = True是将张量拷到当前的这张gpu上
-        input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
-        positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
-        slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        context_lens = torch.tensor(context_lens, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        block_tables = self.prepare_block_tables(seqs)
-        set_context(False, cu_seqlens_q=torch.arange(len(seqs) + 1, device=input_ids.device), slot_mapping=slot_mapping, context_lens=context_lens, block_tables=block_tables, seqs=seqs)
-        return input_ids, positions
-    
-    #为不同大小的batch记录不同的cudagraph
+    def prepare_decode(self, seqs):
+        # 每个有效 decode 请求恰好占一行；换批或抢占后重新绑定。
+        ids = tuple(s.seq_id for s in seqs)
+        if ids != self.bound_seqs:
+            # 原位置仍有效的连续前缀不搬运。换位时先收集后写入，避免状态覆盖。
+            start = 0
+            for row, seq in enumerate(seqs):
+                if seq.linear_row != row:
+                    break
+                start += 1
+            if start < len(seqs):
+                for layer in self.linear_layers:
+                    layer.bind_decode_state(seqs[start:], start)
+                for row in range(start, len(seqs)):
+                    seqs[row].linear_row = row
+            self.bound_seqs = ids
+
+        n = len(seqs)
+        width = max(len(s.block_table) for s in seqs)
+        rows = [[s.last_token for s in seqs], [len(s) - 1 for s in seqs],
+                [s.block_table[-1] * self.block_size + s.last_block_num_tokens - 1 for s in seqs],
+                [len(s) for s in seqs]]
+        data = [v for row in rows for v in row]
+        for s in seqs:
+            data.extend(s.block_table)
+            data.extend([-1] * (width - len(s.block_table)))
+        packed = torch.tensor(data, dtype=torch.int32, device="cpu", pin_memory=True).cuda(non_blocking=True)
+        tokens, positions, slots, lengths = packed[:4*n].view(4, n).unbind()
+        set_context(False, slot_mapping=slots, context_lens=lengths,
+                    block_tables=packed[4*n:].view(n, width), seqs=seqs)
+        return tokens, positions
+
     @torch.inference_mode()
     def capture_cudagraph(self):
-        config = self.config
-        hf_config = config.hf_config
-        max_bs = min(self.config.max_num_seqs, 512)
-        max_num_blocks = (config.max_model_len + self.block_size - 1) // self.block_size
-        input_ids = torch.zeros(max_bs, dtype = torch.int64)
-        positions = torch.zeros(max_bs, dtype = torch.int64)
-        slot_mapping = torch.zeros(max_bs, dtype=torch.int32)
-        context_lens = torch.zeros(max_bs, dtype=torch.int32)
-        block_tables = torch.zeros(max_bs, max_num_blocks, dtype=torch.int32)
-        outputs = torch.zeros(max_bs, hf_config.hidden_size)
-        self.graph_bs = [1, 2, 3, 4] + list(range(16, max_bs + 1, 16))
-        self.graphs = {}
-        self.graph_pool =  None
-
-        for bs in reverse(self.graph_bs):
+        from nanovllm_improving.kernel.attention import flash_attn_varlen_func
+        if flash_attn_varlen_func is None:
+            return
+        # 只捕获精确的批大小，不让填充行改写真实的 KV 或 DeltaNet 状态。
+        width = (self.config.max_model_len + self.block_size - 1) // self.block_size
+        pool = None
+        sizes = {self.capacity, 1024, 896, 768, 640, 512, 384, 256, 192, 128, 96, 64, 48, 32, 16, 8, 4, 3, 2, 1}
+        for n in sorted(sizes, reverse=True):
+            if n > min(self.capacity, self.config.num_kvcache_blocks):
+                continue
+            inputs = torch.zeros(4, n, dtype=torch.int32, device="cuda")
+            tokens, positions, slots, lengths = inputs.unbind()
+            tables = torch.zeros(n, width, dtype=torch.int32, device="cuda")
+            tables[:, 0] = torch.arange(n, device="cuda")
+            slots.copy_(tables[:, 0] * self.block_size)
+            lengths.fill_(1)
+            set_context(False, slot_mapping=slots, context_lens=lengths, block_tables=tables)
+            self.model.compute_logits(self.model(tokens, positions))
             graph = torch.cuda.CUDAGraph()
-            set_context(False, cu_seqlens_q=torch.arange(len(seqs) + 1, device=input_ids.device), slot_mapping=slot_mapping[:bs], context_lens=context_lens[:bs], block_tables=block_tables[:bs])
-            # warmup
-            outputs[:bs] = self.model(input_ids[:bs], positions[:bs])
-            #capture
-            with torch.cuda.graph(graph, self.graph_pool):
-                outputs[:bs] = self.model(input_ids[:bs], positions[:bs])
-            #第一次建图
-            if self.graph_pool is None:
-                self.graph_pool = graph.pool()
-            self.graph[bs] = graph
-            torch.cuda.synchronize()
+            with torch.cuda.graph(graph, pool=pool):
+                logits = self.model.compute_logits(self.model(tokens, positions))
+            pool = graph.pool()
+            self.graphs[n] = (graph, tokens, positions, slots, lengths, tables, logits)
             reset_context()
-
-        self.graph_vars = dict(
-            input_ids=input_ids,
-            positions=positions,
-            slot_mapping=slot_mapping,
-            context_lens=context_lens,
-            block_tables=block_tables,
-            outputs=outputs,
-        )
 
     def prepare_sample(self, seqs: list[Sequence]):
         temperatures = [seq.temperature for seq in seqs]
@@ -256,29 +301,25 @@ class ModelRunner:
         return temperatures
 
 
-    # 判断prefill阶段是否使用提前录制好的cudagraph
     @torch.inference_mode()
-    def run_model(self, input_ids:torch.Tensor, positions: torch.Tensor, is_prefill:bool):
-        if is_prefill or self.enforce_eager or input_ids.size(0) > 512:
+    def run_model(self, input_ids, positions, is_prefill):
+        ctx = get_context()
+        entry = None if is_prefill else self.graphs.get(len(input_ids))
+        if entry is None or ctx.block_tables.size(1) > entry[5].size(1):
             return self.model.compute_logits(self.model(input_ids, positions))
-        else:
-            bs = input_ids.size(0)
-            context = get_context()
-            graph = self.graphs[next (x for x in self.graph_bs if x >= bs)]
-            graph_vars = self.graph_vars
-            graph_vars["input_ids"][:bs] = input_ids
-            graph_vars["positions"][:bs] = positions
-            graph_vars["slot_mapping"].fill_(-1)
-            graph_vars["slot_mapping"][:bs] = context.slot_mapping
-            graph_vars["context_lens"].zero_()
-            graph_vars["context_lens"][:bs] = context.context_lens
-            graph_vars["block_tables"][:bs, :context.block_tables.size(1)] = context.block_tables
-            #把事先录好的那一串 GPU 计算再跑一遍，不再从 CPU 逐个启动 kernel
-            graph.replay()
-            return self.model.compute_logits(graph_vars["outputs"][:bs])
-    
+        graph, tokens, pos, slots, lengths, tables, logits = entry
+        tokens.copy_(input_ids)
+        pos.copy_(positions)
+        slots.copy_(ctx.slot_mapping)
+        lengths.copy_(ctx.context_lens)
+        tables[:, :ctx.block_tables.size(1)].copy_(ctx.block_tables)
+        graph.replay()
+        return logits
+
     # 组好输入并前向，主卡采样后返回新token
     def run(self, seqs:list[Sequence], is_prefill = True):
+        if is_prefill:
+            self.bound_seqs = ()
         input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
         temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
         logits = self.run_model(input_ids, positions, is_prefill)

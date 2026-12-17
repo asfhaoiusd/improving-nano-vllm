@@ -26,6 +26,9 @@ class Sequence:
         self.num_cached_tokens = 0
         self.num_scheduled_tokens = 0
         self.block_table = []
+        self.linear_row = None
+        self.linear_conv = {}
+        self.linear_recurrent = {}
         self.is_prefill = True
         self.temperature = sampling_params.temperature
         self.max_tokens = sampling_params.max_tokens
