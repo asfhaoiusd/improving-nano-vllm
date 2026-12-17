@@ -98,7 +98,7 @@ class LLMEngine:
         while not self.is_finished():
             stats = self.step()
             for seq in seqs:
-                new_ids = seq.completion_token_ids[seen[seq.seq_id]:]
+                new_ids = seq.token_ids[seq.num_prompt_tokens + seen[seq.seq_id]:]
                 seen[seq.seq_id] = seq.num_completion_tokens
                 for token_id in new_ids:
                     yield seq.seq_id, token_id

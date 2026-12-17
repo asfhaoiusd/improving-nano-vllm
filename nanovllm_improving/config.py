@@ -17,8 +17,11 @@ class Config:
     eos: int = -1
     kvcache_block_size: int = 256
     num_kvcache_blocks: int = -1
+    kv_cache_dtype: str = "auto"
 
     def __post_init__(self):
+        if self.kv_cache_dtype not in ("auto", "int8"):
+            raise ValueError("kv_cache_dtype must be auto or int8")
         assert self.kvcache_block_size % 256 == 0
         assert 1 <= self.tensor_parallel_size <= 8
         # 本地目录直接用。仓库名则从 Hugging Face 拉到缓存，再把缓存目录交给后面的权重加载。

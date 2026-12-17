@@ -114,7 +114,9 @@ class Scheduler:
             self.running.extendleft(reversed(decode_seqs))
 
         #prefill
-        while self.waiting and len(decode_seqs) + len(prefill_seqs) < self.max_num_seqs:
+        # 限制首轮递推状态的临时分配，后续 decode 仍可使用全部并发槽。
+        while (self.waiting and len(prefill_seqs) < 128
+               and len(decode_seqs) + len(prefill_seqs) < self.max_num_seqs):
             seq = self.waiting[0]
             ramaining = self.max_num_batched_tokens - num_batch_tokens
             if ramaining == 0:
