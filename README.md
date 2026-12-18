@@ -4,6 +4,31 @@
 
 笔记在 `study_document/计划书.md` 和 `study_document/qwen35手搓.md`。
 
+## 项目结构
+
+| 路径 | 用途 |
+| --- | --- |
+| [example.py](example.py) 和 [run_9b.py](run_9b.py) | 4B 示例和 9B 推理入口 |
+| [nanovllm_improving/](nanovllm_improving/) | 公共接口、配置和采样参数 |
+| [engine/](nanovllm_improving/engine/) | 请求调度、序列状态、KV 块管理和模型执行 |
+| [models/](nanovllm_improving/models/)、[layer/](nanovllm_improving/layer/)、[kernel/](nanovllm_improving/kernel/) | Qwen3.5 模型、采样层和底层算子 |
+| [utils/](nanovllm_improving/utils/) | 执行上下文和权重加载 |
+| [benchmarks/](benchmarks/) | 4B 基准和 9B 多批量性能测试 |
+| [profiling/](profiling/README.md) | 从矩阵乘法练习到单卡 Decode 时间线分析 |
+| [tests/](tests/) | 调度、预填充、KV 缓存和 MTP 检查 |
+| [study_document/](study_document/) | 学习笔记、性能报告和实验数据 |
+
+在仓库根目录使用 `python -m` 运行基准和检查，确保能导入本地源码。
+
+```bash
+python -m tests.check_schedule  # CPU，无需模型权重
+python -m tests.check_prefill   # CUDA
+python -m tests.check_kv        # CUDA 和 flash-attn
+python -m tests.check_mtp       # CUDA 和带 MTP 权重的 9B 模型
+python -m benchmarks.bench      # 4B
+python -m benchmarks.bench_9b --help
+```
+
 ## H100 单卡推理
 
 [长序列与多请求实测](study_document/H100-long.md)覆盖 2K、8K、32K 输入和 1、8、32 条请求，附原始数据和复现命令。
@@ -26,21 +51,21 @@ python run_9b.py --model "$MODEL" --kv-cache-dtype int8 --batch-size 768 --promp
 
 ```bash
 python run_9b.py --attention-backend fa3 --speculative "从1数到100，用逗号分隔。"
-python bench_9b.py --attention-backend fa3 --speculative --batches 1 2 4 --output 128
-python check_mtp.py
+python -m benchmarks.bench_9b --attention-backend fa3 --speculative --batches 1 2 4 --output 128
+python -m tests.check_mtp
 ```
 
 默认 `--attention-backend auto` 在 Hopper 上优先使用可导入的 `_vllm_fa3_C` 扩展（37 参数版 fwd）。当前机器通过 nanovllm 环境的软链接复用主环境 vLLM 的 `vllm_flash_attn/_vllm_fa3_C.abi3.so`，无需启动服务。该扩展依赖匹配的 PyTorch 和 CUDA，单独安装 flash-attn 2 不包含它。自动模式找不到兼容扩展时回退到 FA2，显式指定 fa3 时会报错。可用 `--attention-backend fa2` 对照。INT8 KV 的 decode 仍由 Triton 执行。
 
 投机解码默认关闭。开启后需要带一层 mtp 权重的 Qwen3.5 文本模型，限单卡，最多同时运行 16 条请求以控制临时递推状态开销。MTP 用主模型隐状态和下一个 token 的嵌入预测一个候选。主模型并行验证两个位置，第一位置按原温度采样，匹配候选时才输出第二位置的采样结果并提交对应的卷积和递推状态。拒绝时下轮覆盖无效的 KV 槽位。跨页、剩余输出不足或调度预算不足时整批退回单步。随机采样消耗的随机数会变化，同种子不保证逐字相同。
 
-`check_mtp.py` 用低温数数任务比较单步、强制拒绝和正常投机的输出，覆盖分块 prefill、分页边界及换批。吞吐增益受候选接受率影响，大批量请另测普通模式。
+`tests/check_mtp.py` 用低温数数任务比较单步、强制拒绝和正常投机的输出，覆盖分块 prefill、分页边界及换批。吞吐增益受候选接受率影响，大批量请另测普通模式。
 
 ## 调度：decode 优先的分块 prefill
 
 流式生成先交付本轮解码结果，再执行预填充。两阶段共用 `max_num_batched_tokens`。有解码请求时，预填充默认每轮最多处理 4096 个 token，纯预填充时仍可用满全局预算。队首先到的短请求可以先完成，无需等待后续长输入一起运行。
 
-`bench_9b.py` 和 `run_9b.py` 可用 `--mixed-prefill-tokens` 调整上限，设为 0 可关闭新增的混合预算和长短分批策略。Python 接口使用 `LLM(..., mixed_prefill_tokens=4096)`。详见[实测对照与复现命令](study_document/H100-long.md#预填充算子和混合调度优化前后)。
+`benchmarks/bench_9b.py` 和 `run_9b.py` 可用 `--mixed-prefill-tokens` 调整上限，设为 0 可关闭新增的混合预算和长短分批策略。Python 接口使用 `LLM(..., mixed_prefill_tokens=4096)`。详见[实测对照与复现命令](study_document/H100-long.md#预填充算子和混合调度优化前后)。
 
 进度条按这一轮真正跑过的阶段更新。`step` 分开返回 prefill 的 token 数、decode 实际输出的 token 数和各自的耗时。只跑了一种时，另一行保持上一次的值。
 
@@ -68,7 +93,7 @@ python example.py
 只检查调度：
 
 ```bash
-PYTHONPATH=. python check_schedule.py
+python -m tests.check_schedule
 ```
 
 ## 还在做的部分

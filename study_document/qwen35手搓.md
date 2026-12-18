@@ -476,7 +476,7 @@ print((logits - ref).abs().max())
 
 - C 的第二段 prefill 必须读第一段留下的 `linear_conv` 和 `linear_recurrent`，不能把前 6 个 token 再卷积一遍。
 - A、B 的第二步 decode 必须读到第一步的递推状态，以及 8 层完整注意力里已经写入的 KV。
-- `check_schedule.py` 仍然打印 `schedule check ok`。
+- `tests/check_schedule.py` 仍然打印 `schedule check ok`。
 
 小配置上再比一次：同一串 token 一次 prefill 完，和拆成 6 加剩下再 prefill，对应位置的隐藏状态要一致。
 
