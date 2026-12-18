@@ -39,7 +39,7 @@
 
 ```bash
 conda activate nanovllm
-python bench_9b.py --attention-backend fa3 --batches 1 8 32 \
+python -m benchmarks.bench_9b --attention-backend fa3 --batches 1 8 32 \
   --case 2048 128 --case 8192 128 --case 32768 128 --case 8192 1024 --trials 3
 ```
 
@@ -60,12 +60,12 @@ python bench_9b.py --attention-backend fa3 --batches 1 8 32 \
 - 长输入预填充用 Triton 融合 DeltaNet 的 RMSNorm 和门控，以及 MLP 的 SiLU 和乘法。续块卷积直接读写历史状态。普通解码模式下，如果本轮所有预填充请求都未结束，就跳过词表投影及采样。MTP 保留草稿层的缓存更新。
 - 已经有解码请求时，先交付生成结果，再处理最多 4096 个预填充 token。纯预填充仍可使用全局预算。队首若有能先完成的短请求，调度器会把后面的大段输入留到下一轮。请求保持队列顺序，后来的短请求不会抢占前面的长请求。
 - 使用 `--mixed-prefill-tokens 0` 可关闭新增的预算限制和长短请求分批，仍保留算子优化与解码优先交付。更小的上限可缩短单次预填充阻塞，但会增加分块次数。未测试所有长度、模型和并发组合。
-- `check_prefill.py` 验证分块卷积输出及尾状态与连续卷积一致，并对照两种融合算子的 BF16 数值。`check_schedule.py` 验证共享预算、分块推进和 EOS 处理。随机输入测速不评价长文理解质量。
+- `tests/check_prefill.py` 验证分块卷积输出及尾状态与连续卷积一致，并对照两种融合算子的 BF16 数值。`tests/check_schedule.py` 验证共享预算、分块推进和 EOS 处理。随机输入测速不评价长文理解质量。
 
 以下命令可复测三种输入组合。单独启动时脚本会按实际最大请求数和上下文长度规划缓存，因此显存分配和图捕获规模可能不同。
 
 ```bash
-python bench_9b.py --attention-backend fa3 --batches 4 --first-input 256 --case 8192 128
-python bench_9b.py --attention-backend fa3 --batches 8 --case 8192 128
-python bench_9b.py --attention-backend fa3 --batches 2 --case 32768 128
+python -m benchmarks.bench_9b --attention-backend fa3 --batches 4 --first-input 256 --case 8192 128
+python -m benchmarks.bench_9b --attention-backend fa3 --batches 8 --case 8192 128
+python -m benchmarks.bench_9b --attention-backend fa3 --batches 2 --case 32768 128
 ```

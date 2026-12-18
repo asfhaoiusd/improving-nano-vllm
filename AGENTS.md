@@ -42,6 +42,6 @@
 
 ## 运行
 
-需要 Python 3.10–3.12。入口是 `example.py`、`bench.py` 和 `check_schedule.py`。用 `nanovllm` 这个 conda 环境，不要用 base。
+需要 Python 3.10–3.12。入口是 `example.py`、`benchmarks/bench.py` 和 `tests/check_schedule.py`。用 `nanovllm` 这个 conda 环境，不要用 base。
 
 没有 GPU 或 Qwen3.5-4B 权重时，把调用链讲清楚，不要假装已经跑过正式推理。4B 的 bf16 权重约 8GB，8GB 卡放不下 KV。小配置上的前向可以在 CPU 上对形状。

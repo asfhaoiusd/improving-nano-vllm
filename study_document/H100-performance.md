@@ -46,7 +46,7 @@
 
 各组均预热后取三轮中位数，忽略 EOS，按原始记录精度计算百分比，显示速度保留两位。计时不含模型加载、分词和捕获图。单请求采用聊天模板，其余为随机 token。不同组的输入、并发上限或 token 预算不同。
 
-- 单请求取自本机 `bench-mtp/result` 和 `compare.py`。种子 42，预热输出 12 个 token。可用 [check_mtp.py](../check_mtp.py) 检查接受与拒绝逻辑。
-- 单项测试使用 [bench_9b.py](../bench_9b.py) 的 `measure`，随机种子 42，输入 token 在 [100, 30000) 内采样，最大上下文 256，批次预算 512，预热输出 12 个 token。临时替换仅在测试进程中生效。
+- 单请求取自本机 `bench-mtp/result` 和 `compare.py`。种子 42，预热输出 12 个 token。可用 [check_mtp.py](../tests/check_mtp.py) 检查接受与拒绝逻辑。
+- 单项测试使用 [bench_9b.py](../benchmarks/bench_9b.py) 的 `measure`，随机种子 42，输入 token 在 [100, 30000) 内采样，最大上下文 256，批次预算 512，预热输出 12 个 token。临时替换仅在测试进程中生效。
 - 版本比较取自本机 `bench-7fd82ba/results.log` 和 `bench-h100/final.log` 的总吞吐列。随机种子 0，批次预算 512，基线和优化版的并发上限分别为 4 和 32。
 - 批处理和长输入的原始指标与命令见 [H100 测试记录](H100.md)。复测历史数据时给命令加上 `--attention-backend fa2`。本机日志位于 `/workspace`，未随仓库发布。
