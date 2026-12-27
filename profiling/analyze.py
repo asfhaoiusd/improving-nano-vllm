@@ -1,6 +1,8 @@
 """离线汇总 PyTorch Trace。只依赖 Python 标准库。"""
 import argparse
+import csv
 import json
+import sys
 from collections import defaultdict
 from pathlib import Path
 from statistics import median
@@ -34,11 +36,41 @@ def summarize(path):
         print(f"{len(durations):4} {ratio:7.1%} {sum(durations):10.2f}    {name[:120]}")
 
 
+def stage_windows(path):
+    events = json.loads(path.read_text(encoding="utf-8"))["traceEvents"]
+    windows = sorted((e for e in events if e.get("cat") == "user_annotation"
+                      and e["name"] in ("prefill/total", "decode/total")), key=lambda e: e["ts"])
+    if not windows:
+        raise ValueError(f"{path} 缺少 profiling.stages 的阶段标记")
+    for step, event in enumerate(windows):
+        start = event["ts"]
+        end = start + event["dur"]
+        group = [e for e in events if e.get("ph") == "X" and start <= e["ts"] < end]
+        kernels = sorted((e["ts"], e["dur"]) for e in group if e.get("cat") == "kernel")
+        launches = sum("cudaGraphLaunch" in e["name"] for e in group)
+        # 仅计算阶段窗口内 kernel 覆盖的时间，多流重叠只算一次。
+        last, busy = start, 0
+        for t, duration in kernels:
+            busy += max(0, min(end, t + duration) - max(last, t))
+            last = max(last, t + duration)
+        yield [path.parent.name, event["name"].split("/")[0], step, launches, len(kernels),
+               round(sum(d for _, d in kernels), 2), round(busy, 2), round(event["dur"], 2)]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("traces", nargs="+", type=Path)
-    for path in parser.parse_args().traces:
-        summarize(path)
+    parser.add_argument("--stages", action="store_true", help="按 Prefill 和 Decode 窗口输出 CSV")
+    args = parser.parse_args()
+    if args.stages:
+        writer = csv.writer(sys.stdout, lineterminator="\n")
+        writer.writerow(["run", "stage", "step", "graph_launches", "kernel_count",
+                         "kernel_sum_us", "kernel_union_us", "cpu_window_us"])
+        for path in args.traces:
+            writer.writerows(stage_windows(path))
+    else:
+        for path in args.traces:
+            summarize(path)
 
 
 if __name__ == "__main__":
