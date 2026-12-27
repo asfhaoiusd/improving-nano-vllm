@@ -1,0 +1,106 @@
+stages-Qwen3.5-9B-fa3-eager-b8-128x4 | NVIDIA H100 NVL | torch 2.14.0+cu132
+未采集三轮中位数 ms  input=0.021  prefill=50.913  decode/step=30.941  output=0.078  batch=144.157
+采集区间累计 μs（父行包含子行，不能相加）
+phase     stage                     calls    CPU total     CPU self   CUDA total
+input     total                         1       273.53       107.45         0.00
+input     add_sequence                  8       166.08       166.08         0.00
+prefill   total                         1     79852.34        55.42     39248.59
+prefill   schedule                      1       168.61        83.23         0.00
+prefill   kv.allocate                   8        85.38        85.38         0.00
+prefill   run                           1     79498.52        86.66     39248.59
+prefill   prepare_prefill               1      2696.40       364.80         5.28
+prefill   prepare_sample                1        57.55        31.93         5.44
+prefill   run_model                     1     75661.79      2644.39     38959.92
+prefill   embedding                     1       140.19        49.53         6.37
+prefill   rotary_embedding              1       585.85       186.40        26.27
+prefill   rmsnorm                      65      6301.64      5528.24        69.47
+prefill   deltanet                     24     51755.29      7475.61     17007.71
+prefill   prefill_conv                 24      5044.75      2386.06      4874.59
+prefill   gated_delta_rule             24     27739.43      1860.38      3820.51
+prefill   gated_norm                   24      2303.34      1890.84       134.24
+prefill   mlp                          32      6800.40      3115.57     18382.76
+prefill   full_attention                8      6184.55      2185.43      2437.72
+prefill   attention                     8      2271.81       798.57       323.14
+prefill   lm_head                       1       180.57        61.30       601.60
+prefill   sampling                      1       234.77        80.53       276.07
+prefill   read_tokens                   1       761.34        35.27         1.89
+prefill   postprocess                   1       129.79        71.79         0.00
+prefill   kv.hash_blocks                8        58.00        58.00         0.00
+decode    total                         3    162877.14       154.11     25012.06
+decode    schedule                      3       347.12       174.60         0.00
+decode    kv.may_append                24       172.52       172.52         0.00
+decode    run                           3    161742.48       204.87     25012.06
+decode    prepare_decode                3      5037.21       492.41       539.94
+decode    bind_decode_state            24      4363.99      2307.21       533.35
+decode    prepare_sample                3       178.73        92.71         2.75
+decode    run_model                     3    153770.23      7439.42     23628.98
+decode    embedding                     3       192.29        83.85        18.02
+decode    rotary_embedding              3      1527.44       490.50        61.76
+decode    rmsnorm                     195     18658.10     16443.84         6.81
+decode    deltanet                     72     86682.63     18438.12      9240.90
+decode    causal_conv1d_update         72     10118.79      4945.64       833.07
+decode    gated_delta_rule             72     12730.65     10589.45       185.35
+decode    gated_norm                   72     19105.49      7042.10      1961.66
+decode    mlp                          96     18576.80      6481.65     10175.58
+decode    full_attention               24     17744.69      6325.24      2031.85
+decode    attention                    24      6020.61      2565.06       608.20
+decode    lm_head                       3       244.22        86.23      1760.88
+decode    sampling                      3       627.66       202.09       835.53
+decode    read_tokens                   3      1923.79        69.86         4.86
+decode    postprocess                   3       633.43       242.67         0.00
+decode    kv.hash_blocks               24       175.56       175.56         0.00
+decode    kv.deallocate                 8       215.19       215.19         0.00
+output    total                         1       200.05        65.40         0.00
+output    detokenize                    8       134.65       134.65         0.00
+
+prefill · Self CPU 前十（μs）
+calls     Self CPU    Self CUDA  operation
+   24     21934.21      2933.43  ChunkGatedDeltaRuleFunction
+  249      5286.69     26916.17  aten::mm
+  555      3986.31       533.41  cuLaunchKernelEx
+  558      3255.39         0.00  cudaLaunchKernel
+    1      2159.92         0.00  Activity Buffer Request
+  433      1692.51         0.00  aten::empty
+  232      1228.08      3815.93  aten::copy_
+  269      1187.32         0.00  aten::empty_strided
+   88       815.64       529.93  aten::add
+    7       741.42         0.00  cudaMemcpyAsync
+
+prefill · Self CUDA 前十（μs）
+calls     Self CPU    Self CUDA  operation
+  249      5286.69     26916.17  aten::mm
+  232      1228.08      3815.93  aten::copy_
+   24     21934.21      2933.43  ChunkGatedDeltaRuleFunction
+   24       121.71      2898.55  aten::_conv_depthwise2d
+   24       185.97       576.90  aten::silu
+  555      3986.31       533.41  cuLaunchKernelEx
+   88       815.64       529.93  aten::add
+    1        12.59       223.14  aten::_softmax
+    8       258.58       147.20  _vllm_fa3_C::fwd
+   16       201.32       124.77  aten::_index_put_impl_
+
+decode · Self CPU 前十（μs）
+calls     Self CPU    Self CUDA  operation
+  747     14894.95     17653.25  aten::mm
+ 2697     13406.96         0.00  cudaLaunchKernel
+ 1065      7292.17        18.49  cuLaunchKernelEx
+ 1017      4450.47      2294.06  aten::copy_
+  336      2702.33       627.94  aten::add
+  408      2416.21       813.33  aten::mul
+  648      2367.88         0.00  aten::empty_strided
+  639      2326.39         0.00  aten::empty
+   57      2143.48         0.00  cudaMemcpyAsync
+  480      1956.16         0.00  cudaLaunchKernelExC
+
+decode · Self CUDA 前十（μs）
+calls     Self CPU    Self CUDA  operation
+  747     14894.95     17653.25  aten::mm
+ 1017      4450.47      2294.06  aten::copy_
+  408      2416.21       813.33  aten::mul
+    3        31.14       681.00  aten::_softmax
+  336      2702.33       627.94  aten::add
+  126      1042.73       524.91  aten::cat
+  240      1727.21       502.29  aten::silu
+   24       709.80       346.21  _vllm_fa3_C::fwd
+   72       365.93       255.53  aten::_conv_depthwise2d
+   72       666.18       196.19  aten::mean

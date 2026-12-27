@@ -4,13 +4,14 @@
 
 ## 从一张表看完整推理
 
-在仓库根目录执行。需要 CUDA 和项目依赖，使用支持 Qwen3.5 的 Transformers。无需下载权重即可练习。
+使用完整的 Qwen3.5-9B 权重和单张空闲 CUDA 卡。先运行下方命令，再对照[实测报告](../study_document/9B-profiling.md)读表。
 
 ```bash
-python -m profiling.stages --tiny --batch 2 --input 64 --output 4
+MODEL=/path/to/Qwen3.5-9B
+python -m profiling.stages --model "$MODEL" --batch 1 --input 128 --output 4 --eager
 ```
 
-[stages.py](stages.py) 预热一批，关闭 Profiler 运行三批取中位数，最后单独采集一批。[tiny.py](tiny.py) 用随机权重构造两层模型，分别执行 DeltaNet 和完整注意力，复用项目调度器、分页 KV、模型前向及采样。跳过分词、权重加载、分布式初始化、显存规划和 CUDA Graph。只用来练习读表，不代表 4B 或 9B 的性能。
+[stages.py](stages.py) 预热一批，关闭 Profiler 运行三批并保存到 `baseline.csv`，最后单独采集一批。
 
 终端最后一行给出本次目录。打开其中的 `report.txt` 看阶段和算子排行，`stages.csv` 适合表格软件，`trace.json` 可在 [Perfetto](https://ui.perfetto.dev/) 搜索 `prefill/total`、`decode/total`。输出保存在本机 `profiling/runs/`，不提交到 Git。
 
@@ -23,12 +24,12 @@ python -m profiling.stages --tiny --batch 2 --input 64 --output 4
 | input | 请求入队，传入文本时包括分词 |
 | prefill | 调度到产出首 token，含采样、读回和后处理 |
 | decode/step | 后续整批生成耗时除以步数，包括首次绑定状态和最后一步释放 KV |
-| output | 整理已完成请求，真实模型还会将生成的 token 转成文本 |
+| output | 整理已完成请求，还会将生成的 token 转成文本 |
 | batch | 从入队到输出完成，不含启动、加载权重或图捕获 |
 
 ### 再读累计表
 
-上面的练习每条输出 4 个 token。首个来自 prefill，所以 `decode/total` 的 calls 应为 3。每层都有 MLP，因此 prefill 的 mlp 调用 2 次、decode 调用 6 次。批量执行不会让次数再乘 2。
+上面的练习每条输出 4 个 token。首个来自 prefill，所以 `decode/total` 的 calls 应为 3。每层都有 MLP，因此 prefill 的 mlp 调用 32 次、eager decode 调用 96 次。
 
 - **CPU total** 包含子调用与等待，**CPU self** 排除子调用。**CUDA total** 是 PyTorch 归属到该区间的设备工作累计时间。三列单位都是 μs。CPU 与 GPU 可重叠，父子行也有包含关系，不能直接求和。
 - 比较一次调用时用累计值除以 calls。比较每个 Decode 步时，用该阶段累计值除以 `decode/total` 的 calls。采集本身会增加开销，判断速度请看未采集的基线。
@@ -45,7 +46,7 @@ python -m profiling.stages --tiny --batch 2 --input 64 --output 4
 | prepare_sample、sampling、read_tokens | 采样与结果读回分别用了多久？读回还可能等待之前的 GPU 任务 |
 | postprocess、kv.hash_blocks、kv.deallocate | 哪一步释放了请求？哈希函数被调用不代表启用了前缀缓存 |
 
-### 换成真实模型
+### 切换执行模式及文本输入
 
 单卡空闲时，将 MODEL 改为含配置、分词器和权重的本地目录。先用 eager 看模型内部，再用默认配置看图重放。
 
@@ -96,18 +97,11 @@ python -m profiling.analyze profiling/runs/demo-cuda-*/trace.json
 需要空闲的单张 CUDA GPU、项目推理依赖和完整的本地 Qwen3.5 权重。脚本不下载模型、不停止服务。空闲显存低于 90% 时会退出。该阈值用于减少其他任务干扰，不能保证模型一定放得下。
 
 ```bash
-MODEL=/root/h100-compare/model
+MODEL=/path/to/Qwen3.5-9B
 python -m profiling.decode --model "$MODEL" --batch 1
 python -m profiling.decode --model "$MODEL" --batch 1 --eager
 python -m profiling.decode --model "$MODEL" --batch 8
 python -m profiling.analyze profiling/runs/decode-*/trace.json
-```
-
-上面的模型目录适用于当前实例。其他机器改为本地权重路径。本实例若使用之前对照实验的环境，可先执行以下两行，再运行上面的命令。
-
-```bash
-export PATH="/venv/main/bin:$PATH"
-export PYTHONPATH="/root/h100-compare/deps:/venv/main/lib/python3.14/site-packages/vllm/vllm_flash_attn${PYTHONPATH:+:$PYTHONPATH}"
 ```
 
 固定随机输入长度 128，温度 0.1，忽略 EOS，不开投机解码。先走一次 Prefill，生成第一个 token。之后每步检查 Prefill 数量为零且生成 token 数等于批量。预热、计时和采集在同一请求上依次推进，上下文逐步增长。比较同批量同窗口的运行结果。B8 每步产出 8 个 token，不能把整步延迟当作每个请求只花了八分之一的时间。

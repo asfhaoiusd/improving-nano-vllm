@@ -140,9 +140,7 @@ def report(prof, folder, baseline):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument("--tiny", action="store_true", help="两层随机权重，直接执行")
-    source.add_argument("--model", type=Path, help="本地模型目录")
+    parser.add_argument("--model", type=Path, required=True, help="本地模型目录")
     parser.add_argument("--batch", type=int, default=1)
     parser.add_argument("--input", type=int, default=64)
     parser.add_argument("--output", type=int, default=5, help="含首 token")
@@ -151,44 +149,41 @@ def main():
     args = parser.parse_args()
     if not 1 <= args.batch <= 128 or args.output < 2 or args.input < 1:
         parser.error("batch 1–128，输出至少 2，输入至少 1")
-    if args.prompt is not None and args.tiny:
-        parser.error("--prompt 需要 --model")
     if not torch.cuda.is_available():
         parser.error("需要 CUDA")
     from nanovllm_improving import LLM, SamplingParams
     torch.manual_seed(0)
     length = args.input
-    if args.model:
-        if not (args.model / "config.json").is_file() or not any(args.model.glob("*.safetensors")):
-            parser.error("请提供完整本地模型目录")
-        if args.prompt is not None:
-            from transformers import AutoTokenizer
-            length = len(AutoTokenizer.from_pretrained(str(args.model)).encode(args.prompt))
+    if not (args.model / "config.json").is_file() or not any(args.model.glob("*.safetensors")):
+        parser.error("请提供完整本地模型目录")
+    if args.prompt is not None:
+        from transformers import AutoTokenizer
+        length = len(AutoTokenizer.from_pretrained(str(args.model)).encode(args.prompt))
     if length < 1 or length * args.batch > 16384:
         parser.error("单轮练习要求每条输入非空，整批输入不超过 16384 token")
     context = length + args.output
-    if args.tiny:
-        from .tiny import build
-        engine = build(args.batch, context)
-    else:
-        engine = LLM(str(args.model), max_num_seqs=args.batch, max_model_len=context,
-                     max_num_batched_tokens=16384, enforce_eager=args.eager)
-        if engine.scheduler.max_num_seqs < args.batch or engine.model_runner.config.max_model_len < context:
-            parser.error("实际容量不足，请减少长度或批量")
+    engine = LLM(str(args.model), max_num_seqs=args.batch, max_model_len=context,
+                 max_num_batched_tokens=16384, enforce_eager=args.eager)
+    if engine.scheduler.max_num_seqs < args.batch or engine.model_runner.config.max_model_len < context:
+        parser.error("实际容量不足，请减少长度或批量")
     rng = random.Random(0)
     prompts = [args.prompt if args.prompt is not None else
-               [rng.randrange(100, 4096 if args.tiny else 30000) for _ in range(length)]
+               [rng.randrange(100, 30000) for _ in range(length)]
                for _ in range(args.batch)]
     params = SamplingParams(temperature=0.1, max_tokens=args.output, ignore_eos=True)
     runner = engine.model_runner
     mode = "graph" if args.batch in runner.graphs else "eager"
-    name = f"stages-{'tiny' if args.tiny else args.model.name}-{runner.backend}-{mode}-b{args.batch}-{length}x{args.output}"
+    name = f"stages-{args.model.name}-{runner.backend}-{mode}-b{args.batch}-{length}x{args.output}"
     folder = Path(__file__).parent / "runs" / f"{name}-{datetime.now():%Y%m%d-%H%M%S-%f}"
     folder.mkdir(parents=True)
     inputs = engine, prompts, params, length
     run_batch(*inputs)
     samples = [run_batch(*inputs) for _ in range(3)]
     labels = ("input", "prefill", "decode/step", "output", "batch")
+    with (folder / "baseline.csv").open("w", newline="") as out:
+        writer = csv.writer(out)
+        writer.writerow(labels)
+        writer.writerows(samples)
     baseline = f"{name} | {torch.cuda.get_device_name()} | torch {torch.__version__}\n未采集三轮中位数 ms  "
     baseline += "  ".join(f"{key}={median(vals):.3f}" for key, vals in zip(labels, zip(*samples)))
     with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:

@@ -14,7 +14,7 @@
 | [models/](nanovllm_improving/models/)、[layer/](nanovllm_improving/layer/)、[kernel/](nanovllm_improving/kernel/) | Qwen3.5 模型、采样层和底层算子 |
 | [utils/](nanovllm_improving/utils/) | 执行上下文和权重加载 |
 | [benchmarks/](benchmarks/) | 4B 基准和 9B 多批量性能测试 |
-| [profiling/](profiling/README.md) | 用两层随机模型练习读表，分析 Prefill、Decode 和算子时间线 |
+| [profiling/](profiling/README.md) | 对照 [9B 实测报告](study_document/9B-profiling.md) 读表，分析 Prefill、Decode 和算子时间线 |
 | [tests/](tests/) | 调度、预填充、KV 缓存和 MTP 检查 |
 | [study_document/](study_document/) | 学习笔记、性能报告和实验数据 |
 
