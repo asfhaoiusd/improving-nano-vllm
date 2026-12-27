@@ -378,6 +378,9 @@ class ModelRunner:
         graph.replay()
         return logits
 
+    def read_tokens(self, tokens):
+        return tokens.tolist()
+
     # 组好输入并前向，主卡采样后返回新token
     def run(self, seqs:list[Sequence], is_prefill = True, allow_verify=True):
         if is_prefill:
@@ -398,8 +401,8 @@ class ModelRunner:
             torch.cuda.current_stream().synchronize()
             token_ids = [None] * len(seqs)
         elif self.config.speculative:
-            token_ids = logits.tolist()
+            token_ids = self.read_tokens(logits)
         else:
-            token_ids = self.sampler(logits, temperatures).tolist() if self.rank == 0 else None
+            token_ids = self.read_tokens(self.sampler(logits, temperatures)) if self.rank == 0 else None
         reset_context()
         return token_ids

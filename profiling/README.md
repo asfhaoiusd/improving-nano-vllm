@@ -2,6 +2,62 @@
 
 先读 [demo.py](demo.py)，再看 [capture.py](capture.py) 如何采集，最后用 [decode.py](decode.py) 研究引擎。所有命令从仓库根目录执行。采集用 PyTorch，自带的 [analyze.py](analyze.py) 只需要标准库。
 
+## 从一张表看完整推理
+
+在仓库根目录执行。需要 CUDA 和项目依赖，使用支持 Qwen3.5 的 Transformers。无需下载权重即可练习。
+
+```bash
+python -m profiling.stages --tiny --batch 2 --input 64 --output 4
+```
+
+[stages.py](stages.py) 预热一批，关闭 Profiler 运行三批取中位数，最后单独采集一批。[tiny.py](tiny.py) 用随机权重构造两层模型，分别执行 DeltaNet 和完整注意力，复用项目调度器、分页 KV、模型前向及采样。跳过分词、权重加载、分布式初始化、显存规划和 CUDA Graph。只用来练习读表，不代表 4B 或 9B 的性能。
+
+终端最后一行给出本次目录。打开其中的 `report.txt` 看阶段和算子排行，`stages.csv` 适合表格软件，`trace.json` 可在 [Perfetto](https://ui.perfetto.dev/) 搜索 `prefill/total`、`decode/total`。输出保存在本机 `profiling/runs/`，不提交到 Git。
+
+### 先读报告的前两行
+
+第一行记录模型、注意力后端、执行模式、批大小和输入输出长度。第二行展示未采集时的墙钟耗时，单位 ms。各列分别取中位数。
+
+| 阶段 | 计时边界 |
+|---|---|
+| input | 请求入队，传入文本时包括分词 |
+| prefill | 调度到产出首 token，含采样、读回和后处理 |
+| decode/step | 后续整批生成耗时除以步数，包括首次绑定状态和最后一步释放 KV |
+| output | 整理已完成请求，真实模型还会将生成的 token 转成文本 |
+| batch | 从入队到输出完成，不含启动、加载权重或图捕获 |
+
+### 再读累计表
+
+上面的练习每条输出 4 个 token。首个来自 prefill，所以 `decode/total` 的 calls 应为 3。每层都有 MLP，因此 prefill 的 mlp 调用 2 次、decode 调用 6 次。批量执行不会让次数再乘 2。
+
+- **CPU total** 包含子调用与等待，**CPU self** 排除子调用。**CUDA total** 是 PyTorch 归属到该区间的设备工作累计时间。三列单位都是 μs。CPU 与 GPU 可重叠，父子行也有包含关系，不能直接求和。
+- 比较一次调用时用累计值除以 calls。比较每个 Decode 步时，用该阶段累计值除以 `decode/total` 的 calls。采集本身会增加开销，判断速度请看未采集的基线。
+- 最后四张表按阶段分别列出 Self CPU、Self CUDA 前十。按 CPU 调用树归属算子，未关联到 CPU 算子的 GPU 工作可能缺失。CUDA total 为零时也要检查时间线。
+
+| 从上往下看 | 适合验证的问题 |
+|---|---|
+| schedule、kv.allocate、kv.may_append | 哪一步申请了新页？may_append 仅表示检查是否需要追加 |
+| prepare_prefill、prepare_decode、bind_decode_state | 第一次解码和稳定解码有什么区别？ |
+| run_model、embedding、rotary_embedding、rmsnorm | 模型前向中哪些阶段重复调用？ |
+| full_attention → attention | 含投影的整层与内部 KV 写入、注意力计算相差多少？ |
+| deltanet → prefill_conv / causal_conv1d_update、gated_delta_rule、gated_norm | 卷积和递推在两阶段分别占多久？ |
+| mlp、lm_head | 改变输入长度时哪个更敏感？ |
+| prepare_sample、sampling、read_tokens | 采样与结果读回分别用了多久？读回还可能等待之前的 GPU 任务 |
+| postprocess、kv.hash_blocks、kv.deallocate | 哪一步释放了请求？哈希函数被调用不代表启用了前缀缓存 |
+
+### 换成真实模型
+
+单卡空闲时，将 MODEL 改为含配置、分词器和权重的本地目录。先用 eager 看模型内部，再用默认配置看图重放。
+
+```bash
+MODEL=/path/to/Qwen3.5-9B
+python -m profiling.stages --model "$MODEL" --batch 1 --input 128 --output 5 --eager
+python -m profiling.stages --model "$MODEL" --batch 1 --input 128 --output 5
+python -m profiling.stages --model "$MODEL" --prompt "用一句话解释分页缓存" --output 5 --eager
+```
+
+默认使用随机 token。传入原始文本时覆盖输入长度，不套用聊天模板。为分离阶段，只测等长、单轮预填充、无 MTP 的整批请求，总输入不超过 16384 token。图重放时 Decode 的 Python 层标记可能缺失，可在 run_model 下找 cudaGraphLaunch。大量输出会使时间线很大，入门建议先用 4–8 个 token。
+
 ## 练习一 · 为什么读一个数字会很慢？
 
 先预测一下。每步都算 32 次矩阵乘法，只在最后读一次标量，和每次都用 `.item()` 读取标量，哪个版本单次读取更慢？哪个版本整步更慢？
