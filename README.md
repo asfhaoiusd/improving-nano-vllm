@@ -31,11 +31,13 @@ python -m benchmarks.bench_9b --help
 
 ## H100 单卡推理
 
+[推理性能测试记录](study_document/inference-results.md) 按技术列出优化前后数据，并对照项目历史结果和本地 vLLM 实测的吞吐、首 token 延迟和后续出词间隔。
+
 [长序列与多请求实测](study_document/H100-long.md)覆盖 2K、8K、32K 输入和 1、8、32 条请求，附原始数据和复现命令。
 
 [查看推理加速实测汇总](study_document/H100-performance.md)，对比单请求、各项算子优化、版本升级和大批量吞吐。
 
-`dev_lu_h100` 已实测 Qwen3.5-9B 文本生成。详见 [自 7fd82ba 以来的代码改动、测试条件与性能数据](study_document/H100.md)。
+H100 NVL 单卡已实测 Qwen3.5-9B 文本生成。详见 [自 7fd82ba 以来的代码改动、测试条件与性能数据](study_document/H100.md)。
 
 在配好 PyTorch、FlashAttention 2 和 [H100 可选依赖](pyproject.toml) 的环境中执行以下命令。将模型路径换成本地包含配置、分词器和权重分片的目录。
 
@@ -45,25 +47,31 @@ python run_9b.py --model "$MODEL" "请简要解释分页 KV 缓存。"
 python run_9b.py --model "$MODEL" --kv-cache-dtype int8 --batch-size 768 --prompts-file prompts.txt
 ```
 
-`prompts.txt` 每个非空行是一条请求。默认使用模型原生 KV 精度，添加 `--eager` 可关闭解码图。并发上限会根据实际请求数和显存预算下调。
+`prompts.txt` 每个非空行是一条请求。默认使用模型原生 KV 精度，添加 `--eager` 可关闭解码图。`--batch-size` 默认 768，允许 1–1024，实际并发还受请求数和显存预算限制。INT8 KV 可节省显存，但量化可能改变输出。
+
+`run_9b.py` 要求套用聊天模板后的最长输入加上 `--max-tokens`（默认 128）不超过 4096 个 token。测试更长输入请使用基准脚本，例如 `python -m benchmarks.bench_9b --model "$MODEL" --case 32768 128 --batches 1 8`。
 
 ## FlashAttention 3 与单步 MTP
 
+以下命令沿用上面的 `MODEL`。只想测试 MTP 时可省略 `--attention-backend fa3`，让引擎自动选择后端。
+
 ```bash
-python run_9b.py --attention-backend fa3 --speculative "从1数到100，用逗号分隔。"
-python -m benchmarks.bench_9b --attention-backend fa3 --speculative --batches 1 2 4 --output 128
-python -m tests.check_mtp
+python run_9b.py --model "$MODEL" --attention-backend fa3 --speculative "从1数到100，用逗号分隔。"
+python -m benchmarks.bench_9b --model "$MODEL" --attention-backend fa3 --speculative --batches 1 2 4 --output 128
+python -m tests.check_mtp --model "$MODEL"
 ```
 
-默认 `--attention-backend auto` 在 Hopper 上优先使用可导入的 `_vllm_fa3_C` 扩展（37 参数版 fwd）。当前机器通过 nanovllm 环境的软链接复用主环境 vLLM 的 `vllm_flash_attn/_vllm_fa3_C.abi3.so`，无需启动服务。该扩展依赖匹配的 PyTorch 和 CUDA，单独安装 flash-attn 2 不包含它。自动模式找不到兼容扩展时回退到 FA2，显式指定 fa3 时会报错。可用 `--attention-backend fa2` 对照。INT8 KV 的 decode 仍由 Triton 执行。
+默认 `--attention-backend auto` 在 Hopper 上优先使用兼容的 `_vllm_fa3_C` 扩展（37 参数版 `fwd`），其次选择 FA2，最后回退到 PyTorch SDPA。安装 flash-attn 2 不包含该 FA3 扩展。显式指定 `fa2` 或 `fa3` 时，后端不可用会报错。INT8 KV 的 decode 仍由 Triton 执行。
 
-投机解码默认关闭。开启后需要带一层 mtp 权重的 Qwen3.5 文本模型，限单卡，最多同时运行 16 条请求以控制临时递推状态开销。MTP 用主模型隐状态和下一个 token 的嵌入预测一个候选。主模型并行验证两个位置，第一位置按原温度采样，匹配候选时才输出第二位置的采样结果并提交对应的卷积和递推状态。拒绝时下轮覆盖无效的 KV 槽位。跨页、剩余输出不足或调度预算不足时整批退回单步。随机采样消耗的随机数会变化，同种子不保证逐字相同。
+普通 decode 和 MTP 验证只在批大小与已捕获的 CUDA Graph 完全一致且块表宽度可容纳时重放。其余情况直接执行，包括 prefill 和未进行验证的 MTP 轮次。SDPA 后端不捕获图。
+
+投机解码默认关闭。开启后需要带一层 mtp 权重的 Qwen3.5 文本模型，限单卡，最多同时运行 16 条请求以控制临时递推状态开销。MTP 用主模型隐状态和下一个 token 的嵌入预测一个候选。主模型并行验证两个位置，第一位置按原温度采样，匹配候选时才输出第二位置的采样结果并提交对应的卷积和递推状态。拒绝时下轮覆盖无效的 KV 槽位。批内任一请求缺少候选、跨页、上下文或输出余量不足，或整批调度预算不足时整批退回单步。随机采样消耗的随机数会变化，同种子不保证逐字相同。
 
 `tests/check_mtp.py` 用低温数数任务比较单步、强制拒绝和正常投机的输出，覆盖分块 prefill、分页边界及换批。吞吐增益受候选接受率影响，大批量请另测普通模式。
 
 ## 调度：decode 优先的分块 prefill
 
-流式生成先交付本轮解码结果，再执行预填充。两阶段共用 `max_num_batched_tokens`。有解码请求时，预填充默认每轮最多处理 4096 个 token，纯预填充时仍可用满全局预算。队首先到的短请求可以先完成，无需等待后续长输入一起运行。
+流式生成先交付本轮解码结果，再执行预填充。每轮最多安排 128 条预填充请求。两阶段共用 `max_num_batched_tokens`。有解码请求时，预填充默认每轮最多处理 4096 个 token，纯预填充时仍可用满全局预算。队首先到的短请求可以先完成，无需等待后续长输入一起运行。
 
 `benchmarks/bench_9b.py` 和 `run_9b.py` 可用 `--mixed-prefill-tokens` 调整上限，设为 0 可关闭新增的混合预算和长短分批策略。Python 接口使用 `LLM(..., mixed_prefill_tokens=4096)`。详见[实测对照与复现命令](study_document/H100-long.md#预填充算子和混合调度优化前后)。
 
@@ -73,7 +81,9 @@ python -m tests.check_mtp
 
 `example.py` 使用 `Qwen/Qwen3.5-4B`，`run_9b.py` 使用本地 Qwen3.5-9B。仓库名不是本地目录时，用 `snapshot_download` 拉到缓存，再读 safetensors。配置取外层的 `text_config`。
 
-文本部分 32 层，每 3 层 Gated DeltaNet 再接 1 层完整注意力，一共 24 层线性注意力、8 层完整注意力。完整注意力的 Q 是 16 头、KV 是 4 头，`head_dim` 是 256，只旋转 head 维的四分之一，并带输出门。分页 KV 只分给这 8 层。DeltaNet 不用块表，卷积尾巴和递推状态记在序列上。`lm_head` 是否与词嵌入共享权重由 `tie_word_embeddings` 决定，9B 使用独立输出层。`model.visual` 和 `mtp` 的权重加载时跳过。
+以 4B 为例，文本主干共 32 层，每 3 层 Gated DeltaNet 再接 1 层完整注意力，一共 24 层线性注意力、8 层完整注意力。完整注意力的 Q 是 16 头、KV 是 4 头，`head_dim` 是 256，只旋转 head 维的四分之一，并带输出门。主干只给这 8 层分配分页 KV。DeltaNet 不用块表，卷积尾巴和递推状态记在序列上。`lm_head` 是否与词嵌入共享权重由 `tie_word_embeddings` 决定，9B 使用独立输出层。加载时跳过视觉权重。默认跳过 `mtp` 权重，开启 `--speculative` 后加载 MTP 层并为其额外分配分页 KV。
+
+**前缀缓存**目前对含线性注意力的模型关闭。仅复用 KV 块无法恢复同一位置的 DeltaNet 卷积和递推状态。请求被抢占时，引擎释放 KV 块、清除这两类状态，重新调度时从头计算。
 
 线性注意力的 prefill 在 CUDA 上优先用 Qwen 的 FlashQLA（`flash_qla.chunk_gated_delta_rule`）。逐步生成优先使用 FLA 0.6.1 的原地递推接口，缺少相应算子时走兼容路径。
 
@@ -90,15 +100,8 @@ python example.py
 
 `example.py` 使用 `Qwen/Qwen3.5-4B`，`enforce_eager=True`。第一次运行会从 Hugging Face 下载权重。
 
-只检查调度：
+## 尚未实现的功能
 
-```bash
-python -m tests.check_schedule
-```
-
-## 还在做的部分
-
-这些写在 `study_document/` 里，代码还没作为可运行的结果收进上面的路径。
-
-- 视觉输入。图像先过视觉塔，再按 `image_token_id` 填进语言嵌入。decode 不再跑视觉塔。Qwen3.5-4B 的 deepstack 索引是空的，先不做。视频暂未接入。
-- 采样截断、前缀钉住、按已生成长度选择抢占对象、空闲块按最近使用淘汰、写时复制、抢占时把 KV 换到 CPU、投机解码。块大小保持 256。
+- 图像和视频输入。视觉塔与语言模型的接入方案见 [Qwen3.5 笔记](study_document/qwen35手搓.md)。
+- 混合注意力模型的前缀状态快照与复用、前缀钉住、LRU 淘汰、写时复制和抢占时将 KV 换到 CPU。
+- 按已生成长度选择抢占对象、采样截断和多步投机解码。当前 MTP 每次提出一个候选 token。
