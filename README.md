@@ -1,33 +1,47 @@
 # improving-nano-vllm
 
-在分页 KV 的离线推理代码上继续改的引擎。包名是 `nanovllm_improving`。上游是 [GeeeekExplorer/nano-vllm](https://github.com/GeeeekExplorer/nano-vllm)，那边的基准和模型范围留在原仓库，这里只写我自己的改动。
+**一个基于 [nano-vLLM](https://github.com/GeeeekExplorer/nano-vllm) 的 Qwen3.5 离线文本推理引擎。** 它在单张 NVIDIA GPU 上批量生成文本，并提供基准测试和性能分析工具，帮助开发者定位从输入提示词到逐个生成 token 的耗时。
 
-笔记在 `study_document/计划书.md` 和 `study_document/qwen35手搓.md`。
+仓库提供 [Qwen3.5-4B 示例](example.py) 和 [Qwen3.5-9B 单卡推理脚本](run_9b.py)。你可以直接输入问题，也可以从文件读入一批请求。Python 包名为 `nanovllm_improving`，支持批量生成和流式返回。目前只处理文本，主要性能实验在 H100 NVL 上完成。
 
-## 项目结构
+## 项目解决哪些问题
 
-| 路径 | 用途 |
-| --- | --- |
-| [example.py](example.py) 和 [run_9b.py](run_9b.py) | 4B 示例和 9B 推理入口 |
-| [nanovllm_improving/](nanovllm_improving/) | 公共接口、配置和采样参数 |
-| [engine/](nanovllm_improving/engine/) | 请求调度、序列状态、KV 块管理和模型执行 |
-| [models/](nanovllm_improving/models/)、[layer/](nanovllm_improving/layer/)、[kernel/](nanovllm_improving/kernel/) | Qwen3.5 模型、采样层和底层算子 |
-| [utils/](nanovllm_improving/utils/) | 执行上下文和权重加载 |
-| [benchmarks/](benchmarks/) | 4B 基准和 9B 多批量性能测试 |
-| [profiling/](profiling/README.md) | 对照 [9B 实测报告](study_document/9B-profiling.md) 读表，分析 Prefill、Decode 和算子时间线 |
-| [tests/](tests/) | 调度、预填充、KV 缓存和 MTP 检查 |
-| [study_document/](study_document/) | 学习笔记、性能报告和实验数据 |
+| 推理中的问题 | 引擎如何处理 | 从哪里读代码 |
+| --- | --- | --- |
+| 长提示词进入队列时，正在生成的回答容易停顿 | 优先执行解码（Decode），再用剩余预算分块处理新输入（Prefill） | [请求调度](nanovllm_improving/engine/scheduler.py) |
+| Qwen3.5 的两类注意力需要保存不同的历史信息 | 完整注意力使用分页 KV 缓存，Gated DeltaNet 按请求保存卷积和递推状态 | [模型实现](nanovllm_improving/models/qwen3_5.py) |
+| 每生成一个 token 都要重复提交大量 GPU 操作 | 批量执行 DeltaNet，用 CUDA Graph 重放解码计算，并用 Triton 融合部分算子 | [模型执行](nanovllm_improving/engine/model_runner.py) · [算子](nanovllm_improving/kernel/) |
+| 长上下文占用大量显存 | 可选 INT8 分页 KV 缓存，按 token 和 KV 头量化 | [量化实现](nanovllm_improving/kernel/quant_kv.py) |
+| 如何减少生成同样长度回答所需的解码轮数 | 可选单步 MTP 投机解码，候选通过验证时，一轮最多输出两个 token | [验证与状态更新](nanovllm_improving/engine/model_runner.py) |
 
-在仓库根目录使用 `python -m` 运行基准和检查，确保能导入本地源码。
+## 一次优化能快多少
+
+以 CUDA Graph 为例。在单张 H100 NVL 上运行 Qwen3.5-9B，每条输入 128 个 token、输出 4 个 token。首个 token 在 Prefill 阶段生成，后续 3 步用于测量 Decode。下表取关闭 Profiler 后三轮测试的中位数。
+
+| 同时提交的请求数 | Eager 每步 Decode | CUDA Graph 每步 Decode | Decode 加速倍数 |
+| ---: | ---: | ---: | ---: |
+| 1 | 30.04 ms | 8.30 ms | 3.62× |
+| 8 | 30.94 ms | 9.63 ms | 3.21× |
+
+两组 Prefill 耗时的变化都小于 0.5%。引擎只在解码阶段重放图，所以表中的加速倍数仅适用于这次短输出实验的 Decode 阶段。[查看完整实验、算子排行和原始数据](study_document/9B-profiling.md)。
+
+- **运行模型** → [准备环境和运行 4B](#快速开始) · [批量运行 9B](#h100-单卡推理)
+- **学习推理原理** → [Qwen3.5 模型笔记](study_document/qwen35手搓.md) · [学习计划](study_document/计划书.md)
+- **复现实验** → [分阶段 Profiling 教程](profiling/README.md) · [各项优化收益与 vLLM 对照](study_document/inference-results.md)
+
+## 快速开始
+
+在仓库根目录执行以下命令。项目声明支持 Python 3.10–3.12，需要 CUDA 和兼容的 PyTorch。Qwen3.5-4B 的 bf16 权重大约 8GB，再加上 8 层 KV，8GB 卡放不下。
 
 ```bash
-python -m tests.check_schedule  # CPU，无需模型权重
-python -m tests.check_prefill   # CUDA
-python -m tests.check_kv        # CUDA 和 flash-attn
-python -m tests.check_mtp       # CUDA 和带 MTP 权重的 9B 模型
-python -m benchmarks.bench      # 4B
-python -m benchmarks.bench_9b --help
+conda create -n nanovllm python=3.12 -y  # 已有环境可跳过
+conda activate nanovllm
+pip install torch transformers huggingface_hub safetensors xxhash flash-attn
+pip install flash-qla flash-linear-attention
+python example.py
 ```
+
+`example.py` 使用 `Qwen/Qwen3.5-4B`，`enforce_eager=True`。第一次运行会从 Hugging Face 下载权重。
 
 ## H100 单卡推理
 
@@ -87,18 +101,30 @@ python -m tests.check_mtp --model "$MODEL"
 
 线性注意力的 prefill 在 CUDA 上优先用 Qwen 的 FlashQLA（`flash_qla.chunk_gated_delta_rule`）。逐步生成优先使用 FLA 0.6.1 的原地递推接口，缺少相应算子时走兼容路径。
 
-## 运行
+## 项目结构
 
-需要 Python 3.10–3.12 和 CUDA。Qwen3.5-4B 的 bf16 权重大约 8GB，再加上 8 层 KV，8GB 卡放不下。
+| 路径 | 用途 |
+| --- | --- |
+| [example.py](example.py) 和 [run_9b.py](run_9b.py) | 4B 示例和 9B 推理入口 |
+| [nanovllm_improving/](nanovllm_improving/) | 公共接口、配置和采样参数 |
+| [engine/](nanovllm_improving/engine/) | 请求调度、序列状态、KV 块管理和模型执行 |
+| [models/](nanovllm_improving/models/)、[layer/](nanovllm_improving/layer/)、[kernel/](nanovllm_improving/kernel/) | Qwen3.5 模型、采样层和底层算子 |
+| [utils/](nanovllm_improving/utils/) | 执行上下文和权重加载 |
+| [benchmarks/](benchmarks/) | 4B 基准和 9B 多批量性能测试 |
+| [profiling/](profiling/README.md) | 对照 [9B 实测报告](study_document/9B-profiling.md) 读表，分析 Prefill、Decode 和算子时间线 |
+| [tests/](tests/) | 调度、预填充、KV 缓存和 MTP 检查 |
+| [study_document/](study_document/) | 学习笔记、性能报告和实验数据 |
+
+在仓库根目录使用 `python -m` 运行基准和检查，确保能导入本地源码。
 
 ```bash
-conda activate nanovllm
-pip install torch transformers huggingface_hub safetensors xxhash flash-attn
-pip install flash-qla flash-linear-attention
-python example.py
+python -m tests.check_schedule  # CPU，无需模型权重
+python -m tests.check_prefill   # CUDA
+python -m tests.check_kv        # CUDA 和 flash-attn
+python -m tests.check_mtp       # CUDA 和带 MTP 权重的 9B 模型
+python -m benchmarks.bench      # 4B
+python -m benchmarks.bench_9b --help
 ```
-
-`example.py` 使用 `Qwen/Qwen3.5-4B`，`enforce_eager=True`。第一次运行会从 Hugging Face 下载权重。
 
 ## 尚未实现的功能
 
